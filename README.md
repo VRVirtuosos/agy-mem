@@ -88,6 +88,17 @@ agy-mem doctor .
 
 ---
 
+## Pairing With `agy-fast` (Optional)
+
+`agy-mem` works 100% standalone, and pairs cleanly with **`agy-fast`** when both plugins are installed in Antigravity:
+
+- **Complementary responsibilities (zero overlap):** `agy-mem` handles **persistent cross-session memory** (decisions, deploy runbooks, gotchas, active hand-offs), while `agy-fast` accelerates **live codebase search, symbol outlines, and batched edits**.
+- **Clean `SessionStart` merging:** Antigravity merges both plugins' `SessionStart` hooks automatically — giving you a live workspace/git snapshot from `agy-fast` alongside your Global + Project Memory Index and `ACTIVE.md` hand-off from `agy-mem` on turn 1.
+- **Native `apply_edits` secret protection:** `agy-mem`'s `PreToolUse` secret-leak guard explicitly inspects `agy-fast`'s batched `apply_edits` payloads (both array and JSON-string `edits` modes, plus relative paths resolved against `cwd`), so batched memory updates stay protected against accidental credential leaks.
+- **Shared latency hygiene:** Both plugins are designed around Antigravity's ~7 ms local `read_file` fast path — keeping startup injections compact and avoiding heavy MCP round-trips for reading small Markdown memory files.
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
