@@ -1,0 +1,24 @@
+[package]
+name = "agy-mem"
+version = "1.0.0"
+edition = "2021"
+description = "Fast, single-binary local Markdown AI memory engine for Google Antigravity (SessionStart recall, PreToolUse secret guard, BM25 + fuzzy search)"
+license = "MIT"
+repository = "https://github.com/VRVirtuosos/agy-mem"
+homepage = "https://github.com/VRVirtuosos/agy-mem"
+
+[[bin]]
+name = "agy-mem"
+path = "src/main.rs"
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
