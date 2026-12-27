@@ -744,17 +744,17 @@ fn run_shell_hook(
     stdin_json: &str,
 ) -> Result<(String, u128), String> {
     let t0 = Instant::now();
-    let mut cmd = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.arg("/S")
-                .arg("/C")
-                .raw_arg(format!("\"{}\"", command.trim()));
-        }
+        c.arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{}\"", command.trim()));
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
         c
