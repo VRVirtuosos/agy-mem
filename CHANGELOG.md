@@ -4,6 +4,19 @@ All notable updates to **`agy-mem`** are documented in this file using clear, pl
 
 ---
 
+## v1.2.1 — Self-Documenting `memory_ops` Schema, Ergonomic Field Aliases & MCP Parse-Error Resilience
+
+**Summary:** A focused polish and resilience update matching `agy-fast-mem v1.0.3` for the optional warm `memory_ops` MCP server.
+
+### Improved
+- **Self-Documenting Compact `memory_ops` Description (`src/mcp.rs`):** Added a concise inline key map (`ops:[{action,file?,section?,query?,symptom?,cause?,fix?,status?,goal?,next?,blockers?,olderThan?,dryRun?,all?,reset?}]`) directly into the `memory_ops` tool description so AI agents see every exact parameter name on their first call while keeping the entire MCP tool schema well below the `1,000 B` cap (~560 B / ~140 est. tokens).
+- **Ergonomic Serde Field Aliases (`src/mcp.rs`):** Added forgiving deserialization aliases on `MemoryOp` (`path` -> `file`, `q` -> `query`, `rootCause` / `root_cause` -> `cause`) so common LLM shorthand parameter names work seamlessly without a retry.
+
+### Fixed
+- **Persistent MCP Stdio Parse-Error Resilience (`src/mcp.rs`):** If a stray malformed JSON line arrives on `stdin`, `run_mcp_server()` now replies with a standard JSON-RPC `-32700` parse error and continues serving subsequent requests instead of exiting the stdio server loop.
+
+---
+
 ## v1.2.0 — Warm MCP Mode, Lock-Safe Upgrades, Instant Rollback, Live Cumulative Stats & Strict Validation
 
 **Summary:** Version `1.2.0` brings six production-hardening upgrades and an optional **warm single-tool MCP server (`memory_ops`)** backported directly from building our unified Rust sister plugin ([`VRVirtuosos/agy-fast-mem`](https://github.com/VRVirtuosos/agy-fast-mem)). Upgrades on Windows are now safe even while a live Antigravity session holds file locks, every migration is backed up for **2-second rollback**, plugin manifests pass **`agy plugin validate --strict` with zero errors, zero warnings, and zero hints**, and `agy-mem stats` now tracks **real cumulative calls, avoided PowerShell spawns, avoided Tier-2 cloud checks, measured read savings, and blocked secrets** over time.

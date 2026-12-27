@@ -694,6 +694,42 @@ fn mcp_dual_framing_memory_ops_stats_ledger_and_shared_config() {
     assert!(body_text.contains("Op4 [check]"), "body={body_text}");
     assert!(body_text.contains("Op5 [savings]"), "body={body_text}");
 
+    // 2d. Malformed JSON line must emit JSON-RPC -32700 and NOT kill the persistent MCP server
+    writeln!(stdin, "{{broken json").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let parse_err: Value = serde_json::from_str(line.trim()).expect("ndjson parse error");
+    assert_eq!(parse_err["error"]["code"].as_i64(), Some(-32700));
+
+    // 2e. Ergonomic aliases (`rootCause`, `path`, `q`) work cleanly after malformed JSON recovery
+    let alias_req = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "memory_ops",
+            "arguments": {
+                "cwd": ws,
+                "ops": [
+                    { "action": "lesson", "symptom": "Alias check", "rootCause": "LLM shorthand", "fix": "Serde alias" },
+                    { "action": "outline", "path": "INDEX.md" },
+                    { "action": "search", "q": "Alias check" }
+                ]
+            }
+        }
+    });
+    writeln!(stdin, "{alias_req}").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let alias_resp: Value = serde_json::from_str(line.trim()).expect("ndjson alias call");
+    assert_ne!(alias_resp["result"]["isError"].as_bool(), Some(true), "resp={alias_resp}");
+    let alias_txt = alias_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(alias_txt.contains("Op1 [lesson]"), "alias_txt={alias_txt}");
+    assert!(alias_txt.contains("Op2 [outline]"), "alias_txt={alias_txt}");
+    assert!(alias_txt.contains("Op3 [search]"), "alias_txt={alias_txt}");
+
     drop(stdin);
     let _ = child.wait();
 

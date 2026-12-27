@@ -23,7 +23,7 @@ pub fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "memory_ops",
-            "description": "Batch 1-10 warm local Markdown AI memory actions (zero PowerShell): savings|stats, outline, read_section, context, search, lesson, handoff, archive, check, init. Keep single small memory reads on built-in read_file.",
+            "description": "Batch 1-10 warm memory actions (zero PowerShell). ops:[{action,file?,section?,query?,symptom?,cause?,fix?,status?,goal?,next?,blockers?,olderThan?,dryRun?,all?,reset?}]. Actions: savings|stats, outline, read_section, context, search, lesson, handoff, archive, check, init. Keep single small reads on built-in read_file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -72,11 +72,11 @@ fn parse_vec_or_json_string<T: DeserializeOwned>(val: Option<&Value>) -> Result<
 #[serde(rename_all = "camelCase")]
 pub struct MemoryOp {
     pub action: String,
-    #[serde(default)]
+    #[serde(default, alias = "path")]
     pub file: Option<String>,
     #[serde(default)]
     pub section: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "q")]
     pub query: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
@@ -86,7 +86,7 @@ pub struct MemoryOp {
     pub max_chars: Option<usize>,
     #[serde(default)]
     pub symptom: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "rootCause", alias = "root_cause")]
     pub cause: Option<String>,
     #[serde(default)]
     pub fix: Option<String>,
@@ -419,7 +419,26 @@ pub fn run_mcp_server() {
     let mut writer = stdout.lock();
     let default_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    while let Ok(Some((msg, framing))) = read_mcp_message(&mut reader) {
+    loop {
+        let (msg, framing) = match read_mcp_message(&mut reader) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {e}")
+                    }
+                });
+                if write_mcp_message(&mut writer, &err_resp, Framing::Ndjson).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let id = msg.get("id").cloned();
 

@@ -19,7 +19,7 @@ pub const LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 pub const PLUGIN_JSON: &str = r#"{
   "name": "agy-mem",
   "displayName": "agy-mem",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Fast, single-binary Rust local Markdown AI memory engine for Antigravity: compact ~3ms SessionStart recall, RegexSet secret guard, optional warm memory_ops MCP tool, BM25 + fuzzy search, live stats ledger, and instant rollback.",
   "logo": "assets/logo.svg",
   "license": "MIT",
@@ -144,10 +144,10 @@ pub const SKILL_AGY_MEM_MD: &str = r#"---
 name: agy-mem
 description: Operate the installed agy-mem Rust local Markdown AI memory engine. Use whenever the user asks for memory token savings or live stats, recording a lesson/gotcha, updating or clearing ACTIVE.md hand-offs, outlining or reading a specific memory section, searching active or archived memories, archiving old dated entries, linting or troubleshooting memory health (check/doctor), rolling back legacy plugins, initializing project memory, or configuring ~/.gemini/memory/config.toml.
 metadata:
-  version: "1.2.0"
+  version: "1.2.1"
 ---
 
-# agy-mem Operator Skill (v1.2.0)
+# agy-mem Operator Skill (v1.2.1)
 
 Use this skill whenever the user asks to inspect, query, measure, update, archive, roll back, or configure local AI memory via **`agy-mem`**.
 
