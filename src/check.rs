@@ -1,5 +1,7 @@
+use crate::config::Config;
 use crate::paths::{
-    days_since_iso, find_project_memory_dir, global_memory_dir, list_md_files, read_clean,
+    days_since_iso, extract_links_header, find_project_memory_dir, global_memory_dir,
+    list_md_files, read_clean,
 };
 use crate::secrets::detect_secrets;
 use regex::Regex;
@@ -10,7 +12,6 @@ use std::sync::OnceLock;
 pub const LIMIT_INDEX: usize = 60;
 pub const LIMIT_ACTIVE: usize = 40;
 pub const LIMIT_TOPIC: usize = 150;
-pub const STALE_DAYS: i64 = 45;
 
 #[derive(Debug, Serialize)]
 pub struct FileStat {
@@ -48,6 +49,15 @@ fn date_meta_re() -> &'static Regex {
 }
 
 pub fn check_store(dir: &Path, label: &str) -> (Vec<FileStat>, Vec<CheckIssue>) {
+    let cfg = Config::load();
+    check_store_with_stale(dir, label, cfg.stale_topic_days)
+}
+
+pub fn check_store_with_stale(
+    dir: &Path,
+    label: &str,
+    stale_days: i64,
+) -> (Vec<FileStat>, Vec<CheckIssue>) {
     let mut stats = Vec::new();
     let mut issues = Vec::new();
     if !dir.exists() {
@@ -129,15 +139,26 @@ pub fn check_store(dir: &Path, label: &str) -> (Vec<FileStat>, Vec<CheckIssue>) 
             });
         }
 
+        // Validate optional cross-topic `Links: file-a.md, file-b.md` header
+        for target in extract_links_header(&content) {
+            if !dir.join(&target).is_file() {
+                issues.push(CheckIssue {
+                    severity: "error".into(),
+                    scope: label.into(),
+                    msg: format!("Broken Links: target `{target}` in {}", f.rel_name),
+                });
+            }
+        }
+
         if f.rel_name != "INDEX.md" {
             if let Some(cap_dt) = date_meta_re().captures(&content) {
                 if let Some(age) = days_since_iso(&cap_dt[1]) {
-                    if age > STALE_DAYS {
+                    if age > stale_days {
                         issues.push(CheckIssue {
                             severity: "warn".into(),
                             scope: label.into(),
                             msg: format!(
-                                "{} last verified {age}d ago (>{STALE_DAYS}d)",
+                                "{} last verified {age}d ago (>{stale_days}d)",
                                 f.rel_name
                             ),
                         });
@@ -162,9 +183,19 @@ pub fn check_store(dir: &Path, label: &str) -> (Vec<FileStat>, Vec<CheckIssue>) 
 }
 
 pub fn run_check(workspace: &Path) -> CheckReport {
-    let (mut files, mut issues) = check_store(&global_memory_dir(), "global");
+    let cfg = Config::load();
+    let (mut files, mut issues) =
+        check_store_with_stale(&global_memory_dir(), "global", cfg.stale_topic_days);
+    for w in cfg.warnings {
+        issues.push(CheckIssue {
+            severity: "warn".into(),
+            scope: "config".into(),
+            msg: w,
+        });
+    }
     if let Some(proj_dir) = find_project_memory_dir(workspace, false) {
-        let (p_files, p_issues) = check_store(&proj_dir, "project");
+        let (p_files, p_issues) =
+            check_store_with_stale(&proj_dir, "project", cfg.stale_topic_days);
         files.extend(p_files);
         issues.extend(p_issues);
     }

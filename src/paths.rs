@@ -54,6 +54,10 @@ pub fn normalize_slashes_lower(p: &str) -> String {
     p.replace('\\', "/").to_lowercase()
 }
 
+pub fn estimate_tokens(chars: usize) -> usize {
+    chars.div_ceil(4)
+}
+
 pub fn read_clean(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -92,7 +96,35 @@ pub struct MemoryFile {
     pub full_path: PathBuf,
 }
 
+fn push_subdir_md(dir: &Path, sub: &str, scope_label: &str, out: &mut Vec<MemoryFile>) {
+    let sub_dir = dir.join(sub);
+    let Ok(entries) = fs::read_dir(&sub_dir) else {
+        return;
+    };
+    let mut names: Vec<_> = entries.flatten().collect();
+    names.sort_by_key(|e| e.file_name());
+    for ent in names {
+        let full = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        if full.is_file() && name.ends_with(".md") {
+            out.push(MemoryFile {
+                scope: format!("{scope_label}:{sub}"),
+                rel_name: format!("{sub}/{name}"),
+                full_path: full,
+            });
+        }
+    }
+}
+
 pub fn list_md_files(dir: &Path, scope_label: &str) -> Vec<MemoryFile> {
+    list_md_files_with_archive(dir, scope_label, false)
+}
+
+pub fn list_md_files_with_archive(
+    dir: &Path,
+    scope_label: &str,
+    include_archive: bool,
+) -> Vec<MemoryFile> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return out;
@@ -109,24 +141,150 @@ pub fn list_md_files(dir: &Path, scope_label: &str) -> Vec<MemoryFile> {
                 full_path: full,
             });
         } else if full.is_dir() && name == "local" {
-            if let Ok(local_entries) = fs::read_dir(&full) {
-                let mut lnames: Vec<_> = local_entries.flatten().collect();
-                lnames.sort_by_key(|e| e.file_name());
-                for lent in lnames {
-                    let lfull = lent.path();
-                    let lname = lent.file_name().to_string_lossy().to_string();
-                    if lfull.is_file() && lname.ends_with(".md") {
-                        out.push(MemoryFile {
-                            scope: format!("{scope_label}:local"),
-                            rel_name: format!("local/{lname}"),
-                            full_path: lfull,
-                        });
-                    }
+            push_subdir_md(dir, "local", scope_label, &mut out);
+        } else if include_archive && full.is_dir() && name == "archive" {
+            push_subdir_md(dir, "archive", scope_label, &mut out);
+        }
+    }
+    out
+}
+
+/// Resolves a memory file by explicit path or short filename across project & global stores.
+pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFile> {
+    let trimmed = file_arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let direct = PathBuf::from(trimmed);
+    if direct.is_file() {
+        let rel = direct
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| trimmed.to_string());
+        let norm = normalize_slashes_lower(&direct.to_string_lossy());
+        let scope = if norm.contains("/.gemini/memory/") {
+            "global"
+        } else {
+            "project"
+        };
+        return Some(MemoryFile {
+            scope: scope.to_string(),
+            rel_name: rel,
+            full_path: direct,
+        });
+    }
+
+    let mut candidates = vec![trimmed.to_string()];
+    if !trimmed.to_lowercase().ends_with(".md") {
+        candidates.push(format!("{trimmed}.md"));
+    }
+
+    let try_dir = |dir: &Path, scope: &str| -> Option<MemoryFile> {
+        for cand in &candidates {
+            let direct_fp = dir.join(cand);
+            if direct_fp.is_file() {
+                return Some(MemoryFile {
+                    scope: scope.to_string(),
+                    rel_name: cand.replace('\\', "/"),
+                    full_path: direct_fp,
+                });
+            }
+            for sub in ["local", "archive"] {
+                let sub_fp = dir.join(sub).join(cand);
+                if sub_fp.is_file() {
+                    return Some(MemoryFile {
+                        scope: format!("{scope}:{sub}"),
+                        rel_name: format!("{sub}/{cand}"),
+                        full_path: sub_fp,
+                    });
                 }
+            }
+        }
+        None
+    };
+
+    if let Some(proj_dir) = find_project_memory_dir(workspace, false) {
+        if let Some(mf) = try_dir(&proj_dir, "project") {
+            return Some(mf);
+        }
+    }
+    try_dir(&global_memory_dir(), "global")
+}
+
+/// Extracts cross-topic targets from an optional `Links: file-a.md, file-b.md` header in the first 15 lines.
+pub fn extract_links_header(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in content.lines().take(15) {
+        let trimmed = line
+            .trim()
+            .trim_start_matches(['>', '-', '*', '_'])
+            .trim();
+        let low = trimmed.to_lowercase();
+        if !low.starts_with("links:") {
+            continue;
+        }
+        let rest = &trimmed["links:".len()..];
+        for raw_item in rest.split([',', ';']) {
+            let item = raw_item
+                .trim()
+                .trim_matches(|c| matches!(c, '`' | '_' | '*' | ' ' | '\t'));
+            if item.is_empty() {
+                continue;
+            }
+            let target = if let (Some(lp), Some(rp)) = (item.find("]("), item.rfind(')')) {
+                if rp > lp + 2 {
+                    &item[lp + 2..rp]
+                } else {
+                    item
+                }
+            } else {
+                item
+            };
+            let clean = target.trim().trim_matches(|c| matches!(c, '`' | '"' | '\''));
+            if !clean.is_empty()
+                && clean.to_lowercase().ends_with(".md")
+                && !out
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(clean))
+            {
+                out.push(clean.to_string());
             }
         }
     }
     out
+}
+
+/// Zero-regex UTF-8-safe scan for the first valid `20YY-MM-DD` ISO date in `text`.
+pub fn extract_iso_date(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 10 {
+        if bytes[i] == b'2'
+            && bytes[i + 1] == b'0'
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3].is_ascii_digit()
+            && bytes[i + 4] == b'-'
+            && bytes[i + 5].is_ascii_digit()
+            && bytes[i + 6].is_ascii_digit()
+            && bytes[i + 7] == b'-'
+            && bytes[i + 8].is_ascii_digit()
+            && bytes[i + 9].is_ascii_digit()
+        {
+            if !text.is_char_boundary(i) || !text.is_char_boundary(i + 10) {
+                continue;
+            }
+            let slice = &text[i..i + 10];
+            let m: u32 = slice[5..7].parse().ok()?;
+            let d: u32 = slice[8..10].parse().ok()?;
+            if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return Some(slice);
+            }
+        }
+    }
+    None
 }
 
 /// Returns current UTC date formatted as YYYY-MM-DD using civil-from-days (zero chrono dep).
@@ -141,32 +299,38 @@ pub fn today_iso() -> String {
 }
 
 pub fn days_since_iso(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 10 {
+    let slice = extract_iso_date(text)?;
+    let y: i64 = slice[0..4].parse().ok()?;
+    let m: u32 = slice[5..7].parse().ok()?;
+    let d: u32 = slice[8..10].parse().ok()?;
+    let target_days = days_from_civil(y, m, d);
+    let now_days = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| dur.as_secs())
+        .unwrap_or(0)
+        / 86_400) as i64;
+    Some(now_days - target_days)
+}
+
+/// Parses duration strings like `90d`, `30`, `4w`, `3m`, `1y` into days.
+pub fn parse_duration_days(spec: &str) -> Option<i64> {
+    let s = spec.trim().to_lowercase();
+    if s.is_empty() {
         return None;
     }
-    for i in 0..=bytes.len() - 10 {
-        if bytes[i] == b'2'
-            && bytes[i + 1] == b'0'
-            && bytes[i + 4] == b'-'
-            && bytes[i + 7] == b'-'
-        {
-            let slice = &text[i..i + 10];
-            let y: i64 = slice[0..4].parse().ok()?;
-            let m: u32 = slice[5..7].parse().ok()?;
-            let d: u32 = slice[8..10].parse().ok()?;
-            if (1..=12).contains(&m) && (1..=31).contains(&d) {
-                let target_days = days_from_civil(y, m, d);
-                let now_days = (SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|dur| dur.as_secs())
-                    .unwrap_or(0)
-                    / 86_400) as i64;
-                return Some(now_days - target_days);
-            }
-        }
+    if let Some(num) = s.strip_suffix('d') {
+        return num.trim().parse::<i64>().ok().filter(|&n| n >= 0);
     }
-    None
+    if let Some(num) = s.strip_suffix('w') {
+        return num.trim().parse::<i64>().ok().filter(|&n| n >= 0).map(|n| n * 7);
+    }
+    if let Some(num) = s.strip_suffix('m') {
+        return num.trim().parse::<i64>().ok().filter(|&n| n >= 0).map(|n| n * 30);
+    }
+    if let Some(num) = s.strip_suffix('y') {
+        return num.trim().parse::<i64>().ok().filter(|&n| n >= 0).map(|n| n * 365);
+    }
+    s.parse::<i64>().ok().filter(|&n| n >= 0)
 }
 
 // Howard Hinnant's civil calendar algorithms (public domain).

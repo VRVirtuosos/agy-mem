@@ -1,5 +1,7 @@
 use crate::check::check_store;
+use crate::config::Config;
 use crate::paths::{gemini_home, global_memory_dir, plugin_install_dir, today_iso};
+use crate::savings::startup_savings_oneliner;
 use crate::templates;
 use serde_json::json;
 use std::env;
@@ -64,11 +66,13 @@ pub fn cmd_install(replace_node: bool, skip_doctor: bool) -> Result<(), String> 
     let plugin_dir = plugin_install_dir();
     let bin_dir = plugin_dir.join("bin");
     let rules_dir = plugin_dir.join("rules");
+    let skill_dir = plugin_dir.join("skills").join("agy-mem");
     let target_bin = bin_dir.join(bin_filename());
     let cur_exe = env::current_exe().map_err(|e| format!("Failed resolving current exe: {e}"))?;
 
     fs::create_dir_all(&bin_dir).map_err(|e| format!("Failed creating {}: {e}", bin_dir.display()))?;
     fs::create_dir_all(&rules_dir).map_err(|e| format!("Failed creating {}: {e}", rules_dir.display()))?;
+    fs::create_dir_all(&skill_dir).map_err(|e| format!("Failed creating {}: {e}", skill_dir.display()))?;
 
     // Copy self into plugin/bin/ (skip if already running from exact target path)
     let same_path = fs::canonicalize(&cur_exe)
@@ -93,6 +97,8 @@ pub fn cmd_install(replace_node: bool, skip_doctor: bool) -> Result<(), String> 
         .map_err(|e| format!("Failed writing hooks.json: {e}"))?;
     fs::write(rules_dir.join("AGENTS.md"), templates::RULES_AGENTS_MD)
         .map_err(|e| format!("Failed writing rules/AGENTS.md: {e}"))?;
+    fs::write(skill_dir.join("SKILL.md"), templates::SKILL_AGY_MEM_MD)
+        .map_err(|e| format!("Failed writing skills/agy-mem/SKILL.md: {e}"))?;
 
     println!("Installed plugin -> {}", plugin_dir.display());
 
@@ -155,7 +161,7 @@ pub fn cmd_install(replace_node: bool, skip_doctor: bool) -> Result<(), String> 
         }
     }
 
-    println!("\nNext: Open any project in Antigravity and start a new chat — memory loads automatically in ~3 ms!");
+    println!("\nNext: Open any project in Antigravity and start a new chat — compact memory loads automatically in ~3 ms!");
     Ok(())
 }
 
@@ -241,6 +247,44 @@ pub fn cmd_doctor(workspace: &Path) -> bool {
         }
     }
 
+    let skill_fp = plugin_dir.join("skills").join("agy-mem").join("SKILL.md");
+    match fs::read_to_string(&skill_fp) {
+        Ok(text) if text.contains("name: agy-mem") => {
+            pass("Bundled skill", skill_fp.display().to_string());
+        }
+        _ => fail(
+            "Bundled skill",
+            format!("Missing or invalid SKILL.md at {} (re-run `agy-mem install`)", skill_fp.display()),
+        ),
+    }
+
+    // Check optional config.toml
+    let cfg = Config::load();
+    if let Some(ref cfg_path) = cfg.source_path {
+        if cfg.warnings.is_empty() {
+            pass(
+                "config.toml",
+                format!(
+                    "{} (format={}, max_inject_chars={})",
+                    cfg_path.display(),
+                    cfg.inject_format,
+                    cfg.max_inject_chars
+                ),
+            );
+        } else {
+            println!(
+                "  [WARN] config.toml ({}): {}",
+                cfg_path.display(),
+                cfg.warnings.join(" | ")
+            );
+        }
+    } else {
+        pass(
+            "config.toml",
+            format!("using built-in defaults (format={})", cfg.inject_format),
+        );
+    }
+
     // Check conflicting sibling memory plugins
     let plugins_root = gemini_home().join("config").join("plugins");
     let mut conflicts = Vec::new();
@@ -279,7 +323,13 @@ pub fn cmd_doctor(workspace: &Path) -> bool {
                         .as_str()
                         .unwrap_or("");
                     if !injected.is_empty() || stdout.trim() == "{}" {
-                        pass("SessionStart hook", format!("{ms} ms, {} chars injected", injected.len()));
+                        let extra = startup_savings_oneliner(workspace)
+                            .map(|s| format!(" | {s}"))
+                            .unwrap_or_default();
+                        pass(
+                            "SessionStart hook",
+                            format!("{ms} ms, {} chars injected{extra}", injected.len()),
+                        );
                     } else {
                         fail("SessionStart hook", format!("unexpected payload: {stdout}"));
                     }

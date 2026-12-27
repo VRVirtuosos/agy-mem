@@ -47,6 +47,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -54,11 +55,31 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
         run: sha256sum agy-mem-* > SHA256SUMS.txt
+      - name: Extract verbose release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          awk -v tag="## ${TAG}" '
+            index($0, tag) == 1 { found=1; print; next }
+            found && /^## v[0-9]/ { exit }
+            found { print }
+          ' CHANGELOG.md > release_notes.md || true
+          if [ ! -s release_notes.md ]; then
+            echo "Fallback: no matching CHANGELOG.md section for ${TAG}"
+            rm -f release_notes.md
+          fi
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" artifacts/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "agy-mem ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if [ -f release_notes.md ]; then
+            gh release create "${GITHUB_REF_NAME}" artifacts/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "agy-mem ${GITHUB_REF_NAME}" \
+              --notes-file release_notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" artifacts/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "agy-mem ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

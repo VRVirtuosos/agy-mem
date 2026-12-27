@@ -1,18 +1,17 @@
-use crate::check::{LIMIT_TOPIC, STALE_DAYS};
-use crate::paths::{days_since_iso, find_project_memory_dir, global_memory_dir, read_clean};
+use crate::check::LIMIT_TOPIC;
+use crate::config::Config;
+use crate::paths::{
+    days_since_iso, extract_iso_date, find_project_memory_dir, global_memory_dir, read_clean,
+};
 use crate::secrets::{detect_secrets, is_memory_path};
-use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, OnceLock};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-
-const MAX_INJECT_CHARS: usize = 3500;
-const STALE_ACTIVE_DAYS: i64 = 7;
 
 fn read_stdin_safe(timeout_ms: u64) -> String {
     let (tx, rx) = mpsc::channel();
@@ -25,27 +24,64 @@ fn read_stdin_safe(timeout_ms: u64) -> String {
         .unwrap_or_default()
 }
 
-fn date_meta_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:Last updated|Verified):\s*(20\d{2}-\d{2}-\d{2})")
-            .expect("valid date regex")
-    })
+/// Zero-regex scan for `Last updated: YYYY-MM-DD` or `Verified: YYYY-MM-DD`.
+fn extract_verified_date(content: &str) -> Option<&str> {
+    for line in content.lines().take(25) {
+        let low = line.to_lowercase();
+        if let Some(pos) = low.find("last updated:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "last updated:".len()..]) {
+                return Some(dt);
+            }
+        }
+        if let Some(pos) = low.find("verified:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "verified:".len()..]) {
+                return Some(dt);
+            }
+        }
+    }
+    None
 }
 
-fn active_idle_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?im)^\s*Status:\s*IDLE\b").expect("valid idle regex"))
+/// Zero-regex check for `Status: IDLE` in ACTIVE.md.
+fn is_active_idle(text: &str) -> bool {
+    for line in text.lines().take(12) {
+        let trimmed = line.trim();
+        let low = trimmed.to_lowercase();
+        if let Some(rest) = low.strip_prefix("status:") {
+            let status_tok = rest
+                .trim()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .next()
+                .unwrap_or("");
+            if status_tok == "idle" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-fn active_updated_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?im)^\s*Updated:\s*(20\d{2}-\d{2}-\d{2})").expect("valid updated regex")
-    })
+/// Zero-regex scan for `Updated: YYYY-MM-DD` in ACTIVE.md.
+fn extract_active_updated(text: &str) -> Option<&str> {
+    for line in text.lines().take(12) {
+        let trimmed = line.trim();
+        let low = trimmed.to_lowercase();
+        if let Some(rest) = low.strip_prefix("updated:") {
+            let offset = trimmed.len() - rest.len();
+            if let Some(dt) = extract_iso_date(&trimmed[offset..]) {
+                return Some(dt);
+            }
+        }
+    }
+    None
 }
 
-fn quick_health_scan(mem_dir: &Path, index_content: &str, prefix: &str) -> Vec<String> {
+fn quick_health_scan(
+    mem_dir: &Path,
+    index_content: &str,
+    prefix: &str,
+    stale_topic_days: i64,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     let Ok(entries) = fs::read_dir(mem_dir) else {
         return warnings;
@@ -70,9 +106,9 @@ fn quick_health_scan(mem_dir: &Path, index_content: &str, prefix: &str) -> Vec<S
                 "{prefix} {name} is {line_count} lines (cap {LIMIT_TOPIC})"
             ));
         }
-        if let Some(cap) = date_meta_re().captures(&content) {
-            if let Some(age) = days_since_iso(&cap[1]) {
-                if age > STALE_DAYS {
+        if let Some(dt) = extract_verified_date(&content) {
+            if let Some(age) = days_since_iso(dt) {
+                if age > stale_topic_days {
                     warnings.push(format!("{prefix} {name} stale ({age}d old)"));
                 }
             }
@@ -81,19 +117,228 @@ fn quick_health_scan(mem_dir: &Path, index_content: &str, prefix: &str) -> Vec<S
     warnings
 }
 
-fn format_active_handoff(active_text: &str, proj_name: &str) -> Option<String> {
+fn extract_md_target(cell: &str) -> String {
+    let t = cell.trim().trim_matches('`');
+    if let (Some(lb), Some(rb)) = (t.find("]("), t.rfind(')')) {
+        if rb > lb + 2 {
+            let target = t[lb + 2..rb].trim();
+            if !target.is_empty() {
+                return target.to_string();
+            }
+        }
+    }
+    t.to_string()
+}
+
+fn is_separator_cell(cell: &str) -> bool {
+    let t = cell.trim();
+    !t.is_empty() && t.chars().all(|c| matches!(c, '-' | ':' | ' '))
+}
+
+/// Compresses any Markdown INDEX.md (4-col table, 3-col table, 2-col table, bullet list, or raw prose)
+/// into ultra-dense 1-line entries while preserving static YYYY-MM-DD dates for prompt-cache stability.
+pub fn compress_index_md(content: &str) -> Vec<String> {
+    let mut table_rows = Vec::new();
+    let mut seen_header = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let inner = trimmed.trim_matches('|');
+        let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+        if cells.len() < 2 {
+            continue;
+        }
+        if cells.iter().all(|c| is_separator_cell(c)) {
+            seen_header = true;
+            continue;
+        }
+        let first_low = cells[0].to_lowercase();
+        if !seen_header
+            && (first_low.contains("topic")
+                || first_low.contains("file")
+                || first_low == "name"
+                || first_low == "doc")
+        {
+            continue;
+        }
+        let file_name = extract_md_target(cells[0]);
+        if file_name.is_empty() {
+            continue;
+        }
+        let formatted = match cells.len() {
+            2 => {
+                if cells[1].is_empty() {
+                    file_name
+                } else {
+                    format!("{file_name} | {}", cells[1])
+                }
+            }
+            3 => {
+                if let Some(dt) = extract_iso_date(cells[2]) {
+                    format!("{file_name} | {} ({dt})", cells[1])
+                } else {
+                    format!("{file_name} | {} | {}", cells[1], cells[2])
+                }
+            }
+            _ => {
+                let kw = cells[1];
+                let desc = cells[2];
+                let dt = extract_iso_date(cells[3]);
+                let mut parts = vec![file_name];
+                if !kw.is_empty() {
+                    parts.push(kw.to_string());
+                }
+                if !desc.is_empty() {
+                    parts.push(desc.to_string());
+                }
+                let joined = parts.join(" | ");
+                if let Some(d) = dt {
+                    format!("{joined} ({d})")
+                } else {
+                    joined
+                }
+            }
+        };
+        table_rows.push(formatted);
+    }
+
+    if !table_rows.is_empty() {
+        return table_rows;
+    }
+
+    // Fallback 1: bullet list (`- [file.md](file.md) — summary`)
+    let mut bullets = Vec::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                bullets.push(clean.to_string());
+            }
+        }
+    }
+    if !bullets.is_empty() {
+        return bullets;
+    }
+
+    // Fallback 2: raw non-heading lines
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+fn format_active_markdown(active_text: &str, proj_name: &str, stale_active_days: i64) -> Option<String> {
     let trimmed = active_text.trim();
-    if trimmed.is_empty() || active_idle_re().is_match(trimmed) {
+    if trimmed.is_empty() || is_active_idle(trimmed) {
         return None;
     }
-    let stale_tag = active_updated_re()
-        .captures(trimmed)
-        .and_then(|c| days_since_iso(&c[1]))
-        .filter(|&age| age > STALE_ACTIVE_DAYS)
+    let stale_tag = extract_active_updated(trimmed)
+        .and_then(days_since_iso)
+        .filter(|&age| age > stale_active_days)
         .map(|age| format!(" [STALE HAND-OFF: {age}d old — confirm with user before resuming]"))
         .unwrap_or_default();
     let clipped: String = trimmed.lines().take(40).collect::<Vec<_>>().join("\n");
     Some(format!("### Active Hand-Off ({proj_name}){stale_tag}\n{clipped}"))
+}
+
+fn format_active_compact(active_text: &str, proj_name: &str, stale_active_days: i64) -> Option<String> {
+    let trimmed = active_text.trim();
+    if trimmed.is_empty() || is_active_idle(trimmed) {
+        return None;
+    }
+    let updated = extract_active_updated(trimmed);
+    let stale_tag = updated
+        .and_then(days_since_iso)
+        .filter(|&age| age > stale_active_days)
+        .map(|age| format!(" [STALE HAND-OFF: {age}d old — confirm before resuming]"))
+        .unwrap_or_default();
+
+    let mut goal: Option<String> = None;
+    let mut next_items: Vec<String> = Vec::new();
+    let mut blockers: Option<String> = None;
+    let mut fallback_lines: Vec<String> = Vec::new();
+    let mut cur_section = "";
+
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("# ") {
+            continue;
+        }
+        let low = t.to_lowercase();
+        if low.starts_with("status:") || low.starts_with("updated:") {
+            continue;
+        }
+        if low.starts_with("## ") {
+            if low.contains("goal") {
+                cur_section = "goal";
+            } else if low.contains("next") {
+                cur_section = "next";
+            } else if low.contains("blocker") {
+                cur_section = "blockers";
+            } else {
+                cur_section = "";
+            }
+            continue;
+        }
+        let clean = t
+            .trim_start_matches(['-', '*', ' '])
+            .trim()
+            .to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(rest) = low.strip_prefix("goal:") {
+            let off = clean.len().saturating_sub(rest.len());
+            let val = clean[off..].trim();
+            if !val.is_empty() {
+                goal = Some(val.to_string());
+                continue;
+            }
+        }
+        if let Some(rest) = low.strip_prefix("blockers:") {
+            let off = clean.len().saturating_sub(rest.len());
+            let val = clean[off..].trim();
+            if !val.is_empty() {
+                blockers = Some(val.to_string());
+                continue;
+            }
+        }
+        match cur_section {
+            "goal" if goal.is_none() => goal = Some(clean),
+            "next" if next_items.len() < 3 => next_items.push(clean),
+            "blockers" if blockers.is_none() => blockers = Some(clean),
+            _ if fallback_lines.len() < 3 => fallback_lines.push(clean),
+            _ => {}
+        }
+    }
+
+    let mut parts = Vec::new();
+    if let Some(g) = goal {
+        parts.push(format!("Goal: {g}"));
+    }
+    if !next_items.is_empty() {
+        parts.push(format!("Next: {}", next_items.join("; ")));
+    }
+    if let Some(b) = blockers {
+        if !b.eq_ignore_ascii_case("none") {
+            parts.push(format!("Blockers: {b}"));
+        }
+    }
+    if parts.is_empty() {
+        parts.push(fallback_lines.join(" | "));
+    }
+
+    let date_part = updated.map(|d| format!(", {d}")).unwrap_or_default();
+    Some(format!(
+        "ACTIVE({proj_name}{date_part}){stale_tag}: {}",
+        parts.join(" | ")
+    ))
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -110,9 +355,15 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     )
 }
 
-pub fn handle_session_start() {
-    let raw = read_stdin_safe(350);
-    let payload: Value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| json!({}));
+/// Renders the exact SessionStart systemMessage string.
+/// Shared by `handle_session_start()` and `savings.rs` so token-savings reports are byte-accurate.
+pub fn build_session_start_message(
+    workspace_roots: &[PathBuf],
+    format_override: Option<&str>,
+) -> Option<String> {
+    let cfg = Config::load();
+    let format = format_override.unwrap_or(cfg.inject_format.as_str());
+    let compact = format != "markdown";
 
     let mut sections = Vec::new();
     let mut warnings = Vec::new();
@@ -121,13 +372,122 @@ pub fn handle_session_start() {
     if let Some(global_idx) = read_clean(&global_dir.join("INDEX.md")) {
         let g_trimmed = global_idx.trim();
         if !g_trimmed.is_empty() {
-            sections.push(format!(
-                "### Global Memory Index ({})\n{g_trimmed}",
-                global_dir.display()
+            if compact {
+                let rows = compress_index_md(g_trimmed);
+                sections.push(format!(
+                    "G({}):\n{}",
+                    global_dir.display(),
+                    rows.join("\n")
+                ));
+            } else {
+                sections.push(format!(
+                    "### Global Memory Index ({})\n{g_trimmed}",
+                    global_dir.display()
+                ));
+            }
+            warnings.extend(quick_health_scan(
+                &global_dir,
+                g_trimmed,
+                "[global]",
+                cfg.stale_topic_days,
             ));
-            warnings.extend(quick_health_scan(&global_dir, g_trimmed, "[global]"));
         }
     }
+
+    let mut seen_mem_dirs: HashSet<String> = HashSet::new();
+    for root in workspace_roots {
+        let Some(mem_dir) = find_project_memory_dir(root, true) else {
+            continue;
+        };
+        let key = mem_dir.to_string_lossy().to_lowercase();
+        if !seen_mem_dirs.insert(key) {
+            continue;
+        }
+        let proj_name = mem_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "workspace".into());
+
+        if let Some(proj_idx) = read_clean(&mem_dir.join("INDEX.md")) {
+            let p_trimmed = proj_idx.trim();
+            if !p_trimmed.is_empty() {
+                if compact {
+                    let rows = compress_index_md(p_trimmed);
+                    sections.push(format!(
+                        "P:{proj_name}({}):\n{}",
+                        mem_dir.display(),
+                        rows.join("\n")
+                    ));
+                } else {
+                    sections.push(format!(
+                        "### Project Memory Index: {proj_name} ({})\n{p_trimmed}",
+                        mem_dir.display()
+                    ));
+                }
+                warnings.extend(quick_health_scan(
+                    &mem_dir,
+                    p_trimmed,
+                    &format!("[{proj_name}]"),
+                    cfg.stale_topic_days,
+                ));
+            }
+        }
+
+        if cfg.inject_active {
+            if let Some(active_raw) = read_clean(&mem_dir.join("ACTIVE.md")) {
+                let active_block = if compact {
+                    format_active_compact(&active_raw, &proj_name, cfg.stale_active_days)
+                } else {
+                    format_active_markdown(&active_raw, &proj_name, cfg.stale_active_days)
+                };
+                if let Some(block) = active_block {
+                    sections.push(block);
+                }
+            }
+        }
+
+        if let Some(local_idx) = read_clean(&mem_dir.join("local").join("INDEX.md")) {
+            let l_trimmed = local_idx.trim();
+            if !l_trimmed.is_empty() {
+                if compact {
+                    let rows = compress_index_md(l_trimmed);
+                    sections.push(format!("L:{proj_name}:\n{}", rows.join("\n")));
+                } else {
+                    sections.push(format!("### Private Local Memory ({proj_name})\n{l_trimmed}"));
+                }
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+
+    if !warnings.is_empty() {
+        let top_warn: Vec<String> = warnings.into_iter().take(4).collect();
+        if compact {
+            sections.push(format!("WARN: {}", top_warn.join(" | ")));
+        } else {
+            sections.push(format!("[Memory Health] {}", top_warn.join(" | ")));
+        }
+    }
+
+    let body = if compact {
+        let header = "[agy-mem] Open needed topic via read_file or `agy-mem outline|read --section|search|context`.\n";
+        format!("{header}{}", sections.join("\n\n"))
+    } else {
+        let header = "[agy-mem — Auto-Loaded via SessionStart. Open only the specific topic file(s) needed via read_file or search via agy-mem.]\n\n";
+        format!("{header}{}", sections.join("\n\n"))
+    };
+
+    Some(truncate_chars(&body, cfg.max_inject_chars))
+}
+
+pub fn handle_session_start() {
+    let raw = read_stdin_safe(350);
+    let payload: Value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| json!({}));
 
     let mut candidate_roots: Vec<PathBuf> = Vec::new();
     if let Some(arr) = payload.get("workspacePaths").and_then(|v| v.as_array()) {
@@ -145,63 +505,10 @@ pub fn handle_session_start() {
         }
     }
 
-    let mut seen_mem_dirs: HashSet<String> = HashSet::new();
-    for root in candidate_roots {
-        let Some(mem_dir) = find_project_memory_dir(&root, true) else {
-            continue;
-        };
-        let key = mem_dir.to_string_lossy().to_lowercase();
-        if !seen_mem_dirs.insert(key) {
-            continue;
-        }
-        let proj_name = mem_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "workspace".into());
-
-        if let Some(proj_idx) = read_clean(&mem_dir.join("INDEX.md")) {
-            let p_trimmed = proj_idx.trim();
-            if !p_trimmed.is_empty() {
-                sections.push(format!(
-                    "### Project Memory Index: {proj_name} ({})\n{p_trimmed}",
-                    mem_dir.display()
-                ));
-                warnings.extend(quick_health_scan(
-                    &mem_dir,
-                    p_trimmed,
-                    &format!("[{proj_name}]"),
-                ));
-            }
-        }
-
-        if let Some(active_raw) = read_clean(&mem_dir.join("ACTIVE.md")) {
-            if let Some(block) = format_active_handoff(&active_raw, &proj_name) {
-                sections.push(block);
-            }
-        }
-
-        if let Some(local_idx) = read_clean(&mem_dir.join("local").join("INDEX.md")) {
-            let l_trimmed = local_idx.trim();
-            if !l_trimmed.is_empty() {
-                sections.push(format!("### Private Local Memory ({proj_name})\n{l_trimmed}"));
-            }
-        }
-    }
-
-    if sections.is_empty() {
+    let Some(body) = build_session_start_message(&candidate_roots, None) else {
         print!("{{}}");
         return;
-    }
-
-    if !warnings.is_empty() {
-        let top_warn: Vec<String> = warnings.into_iter().take(4).collect();
-        sections.push(format!("[Memory Health] {}", top_warn.join(" | ")));
-    }
-
-    let header = "[agy-mem — Auto-Loaded via SessionStart. Open only the specific topic file(s) needed via read_file or search via agy-mem.]\n\n";
-    let body = truncate_chars(&format!("{header}{}", sections.join("\n\n")), MAX_INJECT_CHARS);
+    };
 
     let out = json!({
         "injectSteps": [

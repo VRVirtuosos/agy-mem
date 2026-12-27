@@ -1,21 +1,59 @@
-use crate::paths::{find_project_memory_dir, global_memory_dir, list_md_files, read_clean};
+use crate::paths::{
+    estimate_tokens, extract_links_header, find_project_memory_dir, global_memory_dir,
+    list_md_files_with_archive, read_clean, MemoryFile,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
-struct SectionDoc {
-    scope: String,
-    file: String,
-    full_path: String,
-    heading: String,
-    start_line: usize,
-    lines: Vec<String>,
+pub struct SectionDoc {
+    pub scope: String,
+    pub file: String,
+    pub full_path: String,
+    pub heading: String,
+    pub level: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub lines: Vec<String>,
+    pub file_chars: usize,
+    pub related_links: Vec<String>,
     raw_lower: String,
     heading_lower: String,
     file_lower: String,
     tokens: Vec<String>,
     tf: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenSavingsStat {
+    pub returned_chars: usize,
+    pub returned_tokens: usize,
+    pub full_chars: usize,
+    pub full_tokens: usize,
+    pub saved_tokens: usize,
+    pub saved_pct: f64,
+}
+
+impl TokenSavingsStat {
+    pub fn compute(returned_chars: usize, full_chars: usize) -> Self {
+        let returned_tokens = estimate_tokens(returned_chars);
+        let full_tokens = estimate_tokens(full_chars).max(returned_tokens);
+        let saved_tokens = full_tokens.saturating_sub(returned_tokens);
+        let saved_pct = if full_tokens == 0 {
+            0.0
+        } else {
+            ((saved_tokens as f64 / full_tokens as f64) * 1000.0).round() / 10.0
+        };
+        Self {
+            returned_chars,
+            returned_tokens,
+            full_chars,
+            full_tokens,
+            saved_tokens,
+            saved_pct,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -25,10 +63,57 @@ pub struct SearchHit {
     pub file: String,
     pub path: String,
     pub line: usize,
+    pub end_line: usize,
     pub heading: String,
     pub snippet: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_section: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<TokenSavingsStat>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SectionOutline {
+    pub heading: String,
+    pub level: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub lines: usize,
+    pub est_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OutlineResult {
+    pub scope: String,
+    pub file: String,
+    pub path: String,
+    pub total_lines: usize,
+    pub total_chars: usize,
+    pub total_est_tokens: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    pub sections: Vec<SectionOutline>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReadSectionResult {
+    pub scope: String,
+    pub file: String,
+    pub path: String,
+    pub heading: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub content: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<String>,
+    pub stats: TokenSavingsStat,
 }
 
 fn tokenize(text: &str) -> Vec<String> {
@@ -64,7 +149,6 @@ fn is_edit_distance_le_1(a: &str, b: &str) -> bool {
             if edits > 1 {
                 return false;
             }
-            // Adjacent transposition (e.g., "deploi" vs "deploy" or "teh" vs "the")
             if i + 1 < la && j + 1 < lb && ab[i] == bb[j + 1] && ab[i + 1] == bb[j] {
                 i += 2;
                 j += 2;
@@ -84,7 +168,22 @@ fn is_edit_distance_le_1(a: &str, b: &str) -> bool {
     edits <= 1
 }
 
-fn split_sections(
+/// Detects fenced code block delimiters (``` or ~~~ with >= 3 consecutive characters).
+fn detect_fence_marker(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count >= 3 {
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+/// Splits Markdown content into sections, properly ignoring `# comments` inside fenced code blocks.
+pub fn split_sections(
     scope: &str,
     file: &str,
     full_path: &str,
@@ -92,16 +191,23 @@ fn split_sections(
 ) -> Vec<SectionDoc> {
     let mut sections = Vec::new();
     let mut cur_heading = "(top)".to_string();
+    let mut cur_level = 0usize;
     let mut cur_start = 1usize;
     let mut cur_lines: Vec<String> = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    let file_chars = content.chars().count();
+    let related_links = extract_links_header(content);
 
     let flush = |sections: &mut Vec<SectionDoc>,
                  heading: String,
+                 level: usize,
                  start_line: usize,
                  lines: Vec<String>| {
         if lines.is_empty() {
             return;
         }
+        let end_line = start_line + lines.len() - 1;
         let joined = lines.join("\n");
         let raw_lower = joined.to_lowercase();
         let heading_lower = heading.to_lowercase();
@@ -116,8 +222,12 @@ fn split_sections(
             file: file.to_string(),
             full_path: full_path.to_string(),
             heading,
+            level,
             start_line,
+            end_line,
             lines,
+            file_chars,
+            related_links: related_links.clone(),
             raw_lower,
             heading_lower,
             file_lower,
@@ -128,20 +238,44 @@ fn split_sections(
 
     for (i, line) in content.lines().enumerate() {
         let trimmed = line.trim_start();
-        let is_heading = (trimmed.starts_with("# ")
-            || trimmed.starts_with("## ")
-            || trimmed.starts_with("### "))
-            && trimmed.len() > 2;
-        if is_heading {
+
+        if let Some((f_char, f_len)) = active_fence {
+            if let Some((c, len)) = detect_fence_marker(trimmed) {
+                let rest = trimmed[len..].trim();
+                if c == f_char && len >= f_len && rest.is_empty() {
+                    active_fence = None;
+                }
+            }
+            cur_lines.push(line.to_string());
+            continue;
+        } else if let Some((c, len)) = detect_fence_marker(trimmed) {
+            active_fence = Some((c, len));
+            cur_lines.push(line.to_string());
+            continue;
+        }
+
+        let heading_level = if trimmed.starts_with("### ") {
+            3
+        } else if trimmed.starts_with("## ") {
+            2
+        } else if trimmed.starts_with("# ") {
+            1
+        } else {
+            0
+        };
+
+        if heading_level > 0 && trimmed.len() > heading_level + 1 {
             if !cur_lines.is_empty() {
                 flush(
                     &mut sections,
                     cur_heading,
+                    cur_level,
                     cur_start,
                     std::mem::take(&mut cur_lines),
                 );
             }
-            cur_heading = trimmed.trim_start_matches('#').trim().to_string();
+            cur_heading = trimmed[heading_level..].trim().to_string();
+            cur_level = heading_level;
             cur_start = i + 1;
             cur_lines.push(line.to_string());
         } else {
@@ -149,9 +283,148 @@ fn split_sections(
         }
     }
     if !cur_lines.is_empty() {
-        flush(&mut sections, cur_heading, cur_start, cur_lines);
+        flush(&mut sections, cur_heading, cur_level, cur_start, cur_lines);
     }
     sections
+}
+
+pub fn outline_file(file: &MemoryFile) -> Result<OutlineResult, String> {
+    let content =
+        read_clean(&file.full_path).ok_or_else(|| format!("Failed reading {}", file.full_path.display()))?;
+    let total_lines = content.lines().count();
+    let total_chars = content.chars().count();
+    let links = extract_links_header(&content);
+    let secs = split_sections(
+        &file.scope,
+        &file.rel_name,
+        &file.full_path.to_string_lossy(),
+        &content,
+    );
+    let sections = secs
+        .into_iter()
+        .map(|s| {
+            let sec_chars: usize = s.lines.iter().map(|l| l.chars().count() + 1).sum();
+            SectionOutline {
+                heading: s.heading,
+                level: s.level,
+                start_line: s.start_line,
+                end_line: s.end_line,
+                lines: s.lines.len(),
+                est_tokens: estimate_tokens(sec_chars),
+            }
+        })
+        .collect();
+
+    Ok(OutlineResult {
+        scope: file.scope.clone(),
+        file: file.rel_name.clone(),
+        path: file.full_path.to_string_lossy().to_string(),
+        total_lines,
+        total_chars,
+        total_est_tokens: estimate_tokens(total_chars),
+        links,
+        sections,
+    })
+}
+
+pub fn read_section(file: &MemoryFile, query: &str) -> Result<ReadSectionResult, String> {
+    let content =
+        read_clean(&file.full_path).ok_or_else(|| format!("Failed reading {}", file.full_path.display()))?;
+    let secs = split_sections(
+        &file.scope,
+        &file.rel_name,
+        &file.full_path.to_string_lossy(),
+        &content,
+    );
+    let q_clean = query.trim().trim_start_matches('#').trim().to_lowercase();
+    if q_clean.is_empty() {
+        return Err("Section heading query cannot be empty.".into());
+    }
+
+    // 1. Exact case-insensitive heading match
+    let matched = secs
+        .iter()
+        .find(|s| s.heading_lower == q_clean)
+        // 2. Substring match
+        .or_else(|| secs.iter().find(|s| s.heading_lower.contains(&q_clean)))
+        // 3. Token / fuzzy match
+        .or_else(|| {
+            let q_terms = tokenize(&q_clean);
+            if q_terms.is_empty() {
+                return None;
+            }
+            secs.iter()
+                .filter_map(|s| {
+                    let h_terms = tokenize(&s.heading_lower);
+                    let score: usize = q_terms
+                        .iter()
+                        .filter(|qt| {
+                            h_terms.iter().any(|ht| {
+                                ht == *qt
+                                    || ht.contains(qt.as_str())
+                                    || (qt.len() >= 4
+                                        && ht.len() >= 4
+                                        && is_edit_distance_le_1(qt, ht))
+                            })
+                        })
+                        .count();
+                    if score > 0 {
+                        Some((score, s))
+                    } else {
+                        None
+                    }
+                })
+                .max_by_key(|(sc, _)| *sc)
+                .map(|(_, s)| s)
+        });
+
+    let Some(sec) = matched else {
+        let avail: Vec<String> = secs.iter().map(|s| format!("\"{}\"", s.heading)).collect();
+        return Err(format!(
+            "No section matching \"{query}\" in {}. Available headings: {}",
+            file.rel_name,
+            avail.join(", ")
+        ));
+    };
+
+    let body = sec.lines.join("\n");
+    let stats = TokenSavingsStat::compute(body.chars().count(), sec.file_chars);
+    Ok(ReadSectionResult {
+        scope: sec.scope.clone(),
+        file: sec.file.clone(),
+        path: sec.full_path.clone(),
+        heading: sec.heading.clone(),
+        start_line: sec.start_line,
+        end_line: sec.end_line,
+        content: body,
+        related: sec.related_links.clone(),
+        stats,
+    })
+}
+
+fn clip_section_chars(lines: &[String], max_chars: usize, start_line: usize, end_line: usize) -> String {
+    let joined = lines.join("\n");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let mut out = String::new();
+    let budget = max_chars.saturating_sub(90);
+    for line in lines {
+        let add = line.chars().count() + usize::from(!out.is_empty());
+        if out.chars().count() + add > budget && !out.is_empty() {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if out.is_empty() {
+        out = joined.chars().take(budget).collect();
+    }
+    format!(
+        "{out}\n... [clipped at {max_chars} chars; full section is L{start_line}-L{end_line}]"
+    )
 }
 
 pub fn run_search(
@@ -160,21 +433,30 @@ pub fn run_search(
     scope: &str,
     limit: usize,
     expand_top: bool,
-) -> Vec<SearchHit> {
+    include_archive: bool,
+    max_chars: Option<usize>,
+) -> SearchOutcome {
     let terms = tokenize(query);
     if terms.is_empty() {
-        return Vec::new();
+        return SearchOutcome {
+            hits: Vec::new(),
+            stats: None,
+        };
     }
     let phrase = query.trim().to_lowercase();
 
     let mut files = Vec::new();
     if scope != "global" {
         if let Some(proj_dir) = find_project_memory_dir(workspace, false) {
-            files.extend(list_md_files(&proj_dir, "project"));
+            files.extend(list_md_files_with_archive(&proj_dir, "project", include_archive));
         }
     }
     if scope != "project" {
-        files.extend(list_md_files(&global_memory_dir(), "global"));
+        files.extend(list_md_files_with_archive(
+            &global_memory_dir(),
+            "global",
+            include_archive,
+        ));
     }
 
     let mut docs = Vec::new();
@@ -189,7 +471,10 @@ pub fn run_search(
         }
     }
     if docs.is_empty() {
-        return Vec::new();
+        return SearchOutcome {
+            hits: Vec::new(),
+            stats: None,
+        };
     }
 
     // Compute BM25 stats (document frequency & average section length)
@@ -238,8 +523,11 @@ pub fn run_search(
             if eff_tf > 0.0 || file_hit || head_hit {
                 matched_terms += 1;
                 let doc_freq = df.get(q).copied().unwrap_or(1) as f64;
-                let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln().max(0.2);
-                let bm25 = idf * ((eff_tf * (k1 + 1.0)) / (eff_tf + k1 * (1.0 - b + b * (dl / avg_dl))));
+                let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
+                    .ln()
+                    .max(0.2);
+                let bm25 = idf
+                    * ((eff_tf * (k1 + 1.0)) / (eff_tf + k1 * (1.0 - b + b * (dl / avg_dl))));
                 score += bm25 * 3.0;
                 if head_hit {
                     score += 4.5;
@@ -263,7 +551,8 @@ pub fn run_search(
     }
 
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scored
+    let mut top_stats = None;
+    let hits: Vec<SearchHit> = scored
         .into_iter()
         .take(limit)
         .enumerate()
@@ -302,20 +591,41 @@ pub fn run_search(
                 .take(140)
                 .collect();
 
+            let full_section = if expand_top && rank == 0 {
+                let expanded = match max_chars {
+                    Some(cap) => clip_section_chars(&doc.lines, cap, doc.start_line, doc.end_line),
+                    None => doc.lines.join("\n"),
+                };
+                top_stats = Some(TokenSavingsStat::compute(
+                    expanded.chars().count(),
+                    doc.file_chars,
+                ));
+                Some(expanded)
+            } else {
+                None
+            };
+
             SearchHit {
                 score: (score * 10.0).round() / 10.0,
                 scope: doc.scope.clone(),
                 file: doc.file.clone(),
                 path: doc.full_path.clone(),
                 line: doc.start_line + best_offset,
+                end_line: doc.end_line,
                 heading: doc.heading.clone(),
                 snippet: compact,
-                full_section: if expand_top && rank == 0 {
-                    Some(doc.lines.join("\n"))
+                full_section,
+                related: if rank == 0 {
+                    doc.related_links.clone()
                 } else {
-                    None
+                    Vec::new()
                 },
             }
         })
-        .collect()
+        .collect();
+
+    SearchOutcome {
+        hits,
+        stats: top_stats,
+    }
 }

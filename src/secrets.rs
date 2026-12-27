@@ -1,5 +1,5 @@
 use crate::paths::normalize_slashes_lower;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -10,42 +10,64 @@ pub struct SecretHit {
     pub line: usize,
 }
 
-struct SecretRule {
-    label: &'static str,
-    re: Regex,
+const SECRET_DEFS: &[(&str, &str)] = &[
+    ("GitHub PAT", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"),
+    ("GitHub Fine-Grained PAT", r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"),
+    (
+        "OpenAI/Anthropic Secret Key",
+        r"\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{24,}\b",
+    ),
+    ("Google API Key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("AWS Access Key ID", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("Slack Token", r"\bxox[baprs]-[0-9A-Za-z-]{20,}\b"),
+    ("PEM Private Key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    (
+        "JWT Token",
+        r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    ),
+    ("Bearer Token", r"\bBearer\s+[A-Za-z0-9._~+/=-]{24,}\b"),
+    (
+        "Database URL With Password",
+        r"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss)://[^:\s/]*:[^@\s*]{6,}@",
+    ),
+    (
+        "Hardcoded Secret Assignment",
+        r#"(?i)\b(?:password|passwd|api_key|apikey|secret_key|private_key|access_token|auth_token|client_secret)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{12,}["']?"#,
+    ),
+];
+
+fn secret_set() -> &'static RegexSet {
+    static SET: OnceLock<RegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        RegexSet::new(SECRET_DEFS.iter().map(|(_, pat)| *pat)).expect("valid static secret RegexSet")
+    })
 }
 
-fn rules() -> &'static [SecretRule] {
-    static RULES: OnceLock<Vec<SecretRule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let defs: &[(&'static str, &str)] = &[
-            ("GitHub PAT", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"),
-            ("GitHub Fine-Grained PAT", r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"),
-            ("OpenAI/Anthropic Secret Key", r"\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{24,}\b"),
-            ("Google API Key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
-            ("AWS Access Key ID", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-            ("Slack Token", r"\bxox[baprs]-[0-9A-Za-z-]{20,}\b"),
-            ("PEM Private Key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-            ("JWT Token", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-            ("Bearer Token", r"\bBearer\s+[A-Za-z0-9._~+/=-]{24,}\b"),
-            ("Database URL With Password", r"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss)://[^:\s/]*:[^@\s*]{6,}@"),
-            ("Hardcoded Secret Assignment", r#"(?i)\b(?:password|passwd|api_key|apikey|secret_key|private_key|access_token|auth_token|client_secret)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{12,}["']?"#),
-        ];
-        defs.iter()
-            .map(|(label, pat)| SecretRule {
-                label,
-                re: Regex::new(pat).expect("valid static secret regex"),
-            })
+fn secret_regexes() -> &'static [Regex] {
+    static RES: OnceLock<Vec<Regex>> = OnceLock::new();
+    RES.get_or_init(|| {
+        SECRET_DEFS
+            .iter()
+            .map(|(_, pat)| Regex::new(pat).expect("valid static secret regex"))
             .collect()
     })
 }
 
-fn uuid_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-            .expect("valid uuid regex")
-    })
+fn is_uuid_literal(val: &str) -> bool {
+    let b = val.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_placeholder_value(val: &str) -> bool {
@@ -61,25 +83,32 @@ fn is_placeholder_value(val: &str) -> bool {
         || low.starts_with("placeholder")
 }
 
+/// Single-pass RegexSet scan with individual-rule extraction only on candidate lines.
 pub fn detect_secrets(text: &str) -> Vec<SecretHit> {
+    let set = secret_set();
     let mut hits = Vec::new();
     for (idx, line) in text.replace("\r\n", "\n").lines().enumerate() {
         if line.len() < 14 {
             continue;
         }
-        for rule in rules() {
-            if let Some(m) = rule.re.find(line) {
+        let matches = set.matches(line);
+        if !matches.matched_any() {
+            continue;
+        }
+        let res = secret_regexes();
+        for rule_idx in matches.iter() {
+            if let Some(m) = res[rule_idx].find(line) {
                 let matched = m.as_str();
                 let token = matched
                     .split([':', '=', ' ', '\t'])
                     .next_back()
                     .unwrap_or("")
                     .trim_matches(|c| c == '"' || c == '\'');
-                if uuid_re().is_match(token) || is_placeholder_value(token) {
+                if is_uuid_literal(token) || is_placeholder_value(token) {
                     continue;
                 }
                 hits.push(SecretHit {
-                    label: rule.label,
+                    label: SECRET_DEFS[rule_idx].0,
                     line: idx + 1,
                 });
             }
