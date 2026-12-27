@@ -2,15 +2,18 @@ mod check;
 mod config;
 mod hooks;
 mod install;
+mod mcp;
 mod paths;
 mod savings;
 mod search;
 mod secrets;
+mod stats;
 mod templates;
 mod write;
 
 use crate::config::Config;
-use crate::paths::{parse_duration_days, resolve_memory_file};
+use crate::paths::{parse_duration_days, resolve_memory_file, unix_now_secs};
+use crate::stats::{record_event, StatEvent};
 use serde_json::json;
 use std::env;
 use std::path::PathBuf;
@@ -20,10 +23,13 @@ fn print_usage() {
     println!(
         "agy-mem v{} — Fast single-binary local Markdown AI memory engine\n\n\
          Usage:\n  \
-           agy-mem install   [--replace-node] [--skip-doctor]\n  \
+           agy-mem install   [--replace-node] [--no-mcp] [--lazy] [--skip-doctor]\n  \
            agy-mem uninstall\n  \
+           agy-mem rollback\n  \
+           agy-mem mcp       (persistent stdio MCP server exposing warm `memory_ops`)\n  \
            agy-mem init      [workspace]\n  \
-           agy-mem savings   [workspace] [--json]\n  \
+           agy-mem stats     [workspace] [--json] [--reset]\n  \
+           agy-mem savings   [workspace] [--json] [--reset]\n  \
            agy-mem outline   <file> [workspace] [--json]\n  \
            agy-mem read      <file> --section \"<heading>\" [workspace] [--json]\n  \
            agy-mem search    \"<query>\" [workspace] [--scope all|project|global] [--limit 8] [--include-archive] [--json]\n  \
@@ -43,8 +49,11 @@ fn print_usage() {
 struct ParsedArgs {
     pos: Vec<String>,
     json: bool,
+    reset: bool,
     replace_node: bool,
     skip_doctor: bool,
+    no_mcp: bool,
+    lazy: bool,
     include_archive: bool,
     dry_run: bool,
     all: bool,
@@ -63,8 +72,11 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
     let mut out = ParsedArgs {
         pos: Vec::new(),
         json: false,
+        reset: false,
         replace_node: false,
         skip_doctor: false,
+        no_mcp: false,
+        lazy: false,
         include_archive: false,
         dry_run: false,
         all: false,
@@ -82,8 +94,11 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => out.json = true,
-            "--replace-node" => out.replace_node = true,
+            "--reset" | "--reset-stats" => out.reset = true,
+            "--replace-node" | "--replace-legacy" => out.replace_node = true,
             "--skip-doctor" => out.skip_doctor = true,
+            "--no-mcp" => out.no_mcp = true,
+            "--lazy" => out.lazy = true,
             "--include-archive" => out.include_archive = true,
             "--dry-run" => out.dry_run = true,
             "--all" => out.all = true,
@@ -173,22 +188,27 @@ fn main() {
         "-h" | "--help" | "help" => {
             print_usage();
         }
+        "mcp" => mcp::run_mcp_server(),
         "hook" => match args.get(1).map(String::as_str) {
             Some("session-start") => hooks::handle_session_start(),
             Some("secret-guard") => hooks::handle_secret_guard(),
-            _ => {
-                print!("{{}}");
-            }
+            _ => print!("{{}}"),
         },
         "install" => {
             let f = parse_flags(&args[1..], 8);
-            if let Err(e) = install::cmd_install(f.replace_node, f.skip_doctor) {
+            if let Err(e) = install::cmd_install(f.replace_node, f.skip_doctor, f.no_mcp, f.lazy) {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
             }
         }
         "uninstall" => {
             if let Err(e) = install::cmd_uninstall() {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
+        "rollback" => {
+            if let Err(e) = install::cmd_rollback() {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
             }
@@ -201,8 +221,20 @@ fn main() {
                 process::exit(1);
             }
         }
-        "savings" => {
+        "savings" | "stats" => {
             let f = parse_flags(&args[1..], 8);
+            if f.reset {
+                match stats::reset_stats() {
+                    Ok(()) => {
+                        println!("Live cumulative stats ledger reset.");
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        process::exit(1);
+                    }
+                }
+            }
             let ws = resolve_ws(f.pos.first());
             let report = savings::compute_savings(&ws);
             if f.json {
@@ -260,7 +292,9 @@ fn main() {
                 process::exit(1);
             };
             let Some(sec_query) = f.section.as_deref() else {
-                eprintln!("ERROR: Missing `--section \"<heading>\"`. Use `agy-mem outline {file_arg}` to list headings.");
+                eprintln!(
+                    "ERROR: Missing `--section \"<heading>\"`. Use `agy-mem outline {file_arg}` to list headings."
+                );
                 process::exit(1);
             };
             let ws = resolve_ws(f.pos.get(1));
@@ -270,6 +304,18 @@ fn main() {
             };
             match search::read_section(&mf, sec_query) {
                 Ok(res) => {
+                    let saved_b = res
+                        .stats
+                        .full_chars
+                        .saturating_sub(res.stats.returned_chars) as u64;
+                    record_event(&StatEvent {
+                        ts: unix_now_secs(),
+                        tool: "read_section".into(),
+                        calls: 1,
+                        logical_ops: 1,
+                        saved_bytes: saved_b,
+                        ..Default::default()
+                    });
                     if f.json {
                         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
                     } else {
@@ -318,6 +364,16 @@ fn main() {
                 f.include_archive,
                 eff_max_chars,
             );
+            if let Some(ref st) = outcome.stats {
+                record_event(&StatEvent {
+                    ts: unix_now_secs(),
+                    tool: "context".into(),
+                    calls: 1,
+                    logical_ops: 1,
+                    saved_bytes: st.full_chars.saturating_sub(st.returned_chars) as u64,
+                    ..Default::default()
+                });
+            }
             if f.json {
                 let payload = json!({
                     "ok": true,
@@ -364,9 +420,12 @@ fn main() {
                 process::exit(1);
             }
             let ws = resolve_ws(f.pos.get(3));
-            if let Err(e) = write::cmd_lesson(&f.pos[0], &f.pos[1], &f.pos[2], &ws) {
-                eprintln!("ERROR: {e}");
-                process::exit(1);
+            match write::cmd_lesson(&f.pos[0], &f.pos[1], &f.pos[2], &ws) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
             }
         }
         "handoff" => {
@@ -376,15 +435,18 @@ fn main() {
                 process::exit(1);
             };
             let ws = resolve_ws(f.pos.first());
-            if let Err(e) = write::cmd_handoff(
+            match write::cmd_handoff(
                 &ws,
                 status,
                 f.goal.as_deref(),
                 &f.next_items,
                 f.blockers.as_deref(),
             ) {
-                eprintln!("ERROR: {e}");
-                process::exit(1);
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
             }
         }
         "archive" => {
@@ -399,9 +461,12 @@ fn main() {
             } else {
                 (f.pos.first().map(String::as_str), resolve_ws(f.pos.get(1)))
             };
-            if let Err(e) = write::cmd_archive(target_file, f.all, &ws, older_days, f.dry_run) {
-                eprintln!("ERROR: {e}");
-                process::exit(1);
+            match write::cmd_archive(target_file, f.all, &ws, older_days, f.dry_run) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
             }
         }
         "check" | "status" => {

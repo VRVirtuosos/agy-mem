@@ -4,6 +4,52 @@ All notable updates to **`agy-mem`** are documented in this file using clear, pl
 
 ---
 
+## v1.2.0 — Warm MCP Mode, Lock-Safe Upgrades, Instant Rollback, Live Cumulative Stats & Strict Validation
+
+**Summary:** Version `1.2.0` brings six production-hardening upgrades and an optional **warm single-tool MCP server (`memory_ops`)** backported directly from building our unified Rust sister plugin ([`VRVirtuosos/agy-fast-mem`](https://github.com/VRVirtuosos/agy-fast-mem)). Upgrades on Windows are now safe even while a live Antigravity session holds file locks, every migration is backed up for **2-second rollback**, plugin manifests pass **`agy plugin validate --strict` with zero errors, zero warnings, and zero hints**, and `agy-mem stats` now tracks **real cumulative calls, avoided PowerShell spawns, avoided Tier-2 cloud checks, measured read savings, and blocked secrets** over time.
+
+This release is **100% backward-compatible** with all existing `~/.gemini/memory/` and `<workspace>/.agents/memory/` Markdown files and still requires zero external runtime dependencies.
+
+### What's New
+
+#### 1. Warm Single-Tool MCP Server (`agy-mem mcp` -> `memory_ops`) With `--no-mcp` & `--lazy` Modes
+- **What it does:** `agy-mem install` now registers a lightweight, zero-PowerShell MCP stdio server (`mem`) exposing a single batched tool: **`memory_ops`**. In one tool call, Antigravity can pack up to 10 actions (`savings`/`stats`, `outline`, `read_section`, `context`, `search`, `lesson`, `handoff`, `archive`, `check`, `init`) with **zero PowerShell cold-start overhead** (~300–500 ms saved per command on Windows) and an automatic **8.8 KB inline output cap** with spill-to-disk recovery (`~/.gemini/cache/agy-mem/spills/`).
+- **Antigravity protocol hardened:** Automatically detects and mirrors both **LSP `Content-Length`** and **NDJSON** framing per request, negotiates MCP `protocolVersion`, accepts both JSON arrays and stringified-JSON `ops` payloads (`vec_or_json_string`), supports `toolSummary`, and keeps the entire tool schema at just **456 bytes (~114 est. tokens)** (`<= 1,000 B` cap).
+- **Tier-1 speed preserved:** Single small memory reads (`INDEX.md`, short topic files) stay on Antigravity's built-in `read_file` (~6.7 ms, zero cloud review).
+- **Opt-out & lazy modes:**
+  - Prefer pure zero-MCP hooks-only mode (`0 B` schema overhead)? Run `agy-mem install --no-mcp` (or `install.ps1 -NoMcp`) — it explicitly removes any stale `mcp_config.json` from prior installs.
+  - Want `memory_ops` registered as lazy-loaded? Run `agy-mem install --lazy` (or `install.ps1 -Lazy`), which writes `"eager": false`.
+
+#### 2. Live Cumulative Stats Ledger (`stats.jsonl` + `agy-mem stats` Alias + `--reset`)
+- **What changed:** Every `memory_ops` MCP call, CLI `read --section` / `context` lookup, and `secret-guard` / writer block appends a compact JSONL record to `~/.gemini/cache/agy-mem/stats.jsonl` (lazily compacted into `stats-base.json` once it reaches 256 KB). `SessionStart` remains **100% read-only** so startup latency never increases.
+- **What it reports:** `agy-mem stats` (new alias for `agy-mem savings`) now displays a live **Section 4 — Cumulative Ledger** tracking total calls, logical ops packed, Tier-2 cloud checks avoided by batching, measured bytes/tokens saved, spill tokens offloaded, PowerShell cold starts avoided, estimated wall-clock seconds saved, and secrets blocked — plus **honest live MCP schema byte accounting** (`0 B` when `--no-mcp`).
+- **Clean reset:** Run `agy-mem stats --reset` (or `memory_ops` with `{"action":"stats","reset":true}`) anytime to zero the ledger.
+
+#### 3. Windows Lock-Safe In-Place Upgrades & 2-Second `agy-mem rollback`
+- **Lock-safe binary swaps:** On Windows, a running MCP server locks `agy-mem.exe` against direct overwriting (`OS Error 32`). `agy-mem install` now renames the live binary to `agy-mem.exe.old` before copying the new binary and cleans up stale `.old` files on the next run.
+- **Non-destructive `--replace-node` backups & instant rollback:** Instead of permanently deleting `antigravity-memory-layer`, `install --replace-node` backs it up into `~/.gemini/cache/agy-mem/rollback/antigravity-memory-layer/` (stripping manifests safely if Windows holds a CWD lock on the old folder). Need to revert? Run `agy-mem rollback` to restore the backed-up legacy plugin and remove `agy-mem` in ~2 seconds while preserving 100% of your Markdown memories.
+
+#### 4. Zero-Hint `agy plugin validate --strict` Compliance & Reliable Windows Validation
+- **Complete plugin metadata:** `agy-mem install` now embeds a crisp vector icon (`assets/logo.svg`) and populates full `plugin.json` metadata (`displayName`, `logo`, `license`, `homepage`, `repository`, `keywords`, `suggestedPrompts`) so `agy plugin validate --strict` passes with **0 errors, 0 warnings, and 0 hints** in both default MCP and `--no-mcp` modes.
+- **Reliable `doctor` checks:** `agy-mem doctor` now invokes `cmd /c agy plugin validate --strict` on Windows (and `agy` on Unix), runs a live stdio `initialize` + `tools/list` smoke test against `agy-mem mcp`, and detects active dual-hook conflicts against both `antigravity-memory-layer` and unified `agy-fast-mem` using active manifest detection.
+
+#### 5. Shared `config.toml` Ecosystem Parity & Race-Free Atomic Writes
+- **New `config.toml` keys:** Supports `max_output_bytes` (default `8800`), `enable_spill` (default `true`), and `stats_tracking` (default `true`), and silently accepts shared `agy-fast-mem` key `snapshot_max_chars` with zero warnings so users switching between standalone `agy-mem` and unified `agy-fast-mem` can share one `config.toml`.
+- **Race-free atomic writes:** All file writes (`lesson`, `handoff`, `archive`, `stats` compaction) now use nanosecond-suffixed temp files (`.<name>.<nanos>.tmp`) before atomic rename to eliminate collisions under concurrent subagents.
+
+### How to Upgrade
+- **Windows (1-line PowerShell — default warm MCP mode):**
+  ```powershell
+  irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1 | iex
+  ```
+- **Windows (hooks-only / zero MCP schema):**
+  ```powershell
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1))) -NoMcp
+  ```
+- **From downloaded release binary:** `.\agy-mem-windows-x64.exe install` (add `--no-mcp`, `--lazy`, or `--replace-node` as desired; run `agy-mem rollback` anytime to restore a replaced legacy plugin).
+
+---
+
 ## v1.1.0 — Token Savings, Speed, Structured Workflows & Bundled AI Skill
 
 **Summary:** Version `1.1.0` focuses on **cutting AI token consumption by 50–70%**, giving you a **live command to measure your exact token savings**, making `SessionStart` and secret scanning even faster, adding **one-command memory writers and archive rotation**, and bundling an **on-demand Antigravity skill** so you can trigger every feature simply by asking in plain English.

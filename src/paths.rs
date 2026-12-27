@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const SPILL_TTL_SECS: u64 = 24 * 60 * 60;
+
 pub fn home_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -50,6 +52,26 @@ pub fn plugin_install_dir() -> PathBuf {
     gemini_home().join("config").join("plugins").join("agy-mem")
 }
 
+pub fn cache_dir() -> PathBuf {
+    gemini_home().join("cache").join("agy-mem")
+}
+
+pub fn spills_dir() -> PathBuf {
+    cache_dir().join("spills")
+}
+
+pub fn rollback_dir() -> PathBuf {
+    cache_dir().join("rollback")
+}
+
+pub fn stats_log_path() -> PathBuf {
+    cache_dir().join("stats.jsonl")
+}
+
+pub fn stats_base_path() -> PathBuf {
+    cache_dir().join("stats-base.json")
+}
+
 pub fn normalize_slashes_lower(p: &str) -> String {
     p.replace('\\', "/").to_lowercase()
 }
@@ -58,10 +80,118 @@ pub fn estimate_tokens(chars: usize) -> usize {
     chars.div_ceil(4)
 }
 
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub fn read_clean(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     Some(stripped.replace("\r\n", "\n"))
+}
+
+/// Race-free atomic write using nanosecond-suffixed temp filenames (safe under concurrent subagents).
+pub fn atomic_write_str(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "memory".into());
+    let tmp = path.with_file_name(format!(".{fname}.{nanos}.tmp"));
+    if fs::write(&tmp, content).is_ok() {
+        if fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    fs::write(path, content).map_err(|e| format!("Failed writing {}: {e}", path.display()))
+}
+
+pub fn write_spill(tool_name: &str, full_text: &str) -> Option<PathBuf> {
+    let dir = spills_dir();
+    fs::create_dir_all(&dir).ok()?;
+    let now = unix_now_secs();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(meta) = ent.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(age) = SystemTime::now().duration_since(modified) {
+                        if age.as_secs() > SPILL_TTL_SECS {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let safe_tool: String = tool_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = dir.join(format!("{safe_tool}-{now}-{nanos}.txt"));
+    fs::write(&path, full_text).ok()?;
+    Some(path)
+}
+
+pub fn enforce_inline_cap(
+    tool_name: &str,
+    full_text: &str,
+    max_bytes: usize,
+    enable_spill: bool,
+) -> (String, usize) {
+    if full_text.len() <= max_bytes {
+        return (full_text.to_string(), 0);
+    }
+    let spill_note = if enable_spill {
+        match write_spill(tool_name, full_text) {
+            Some(p) => format!(
+                "\n... [truncated to <= {max_bytes}B; full output ({} B) saved: {} — inspect specific lines via read_file]",
+                full_text.len(),
+                p.display()
+            ),
+            None => format!("\n... [truncated to <= {max_bytes}B from {} B]", full_text.len()),
+        }
+    } else {
+        format!("\n... [truncated to <= {max_bytes}B from {} B]", full_text.len())
+    };
+
+    let budget = max_bytes.saturating_sub(spill_note.len() + 8);
+    let mut cut = budget.min(full_text.len());
+    while cut > 0 && !full_text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let slice = &full_text[..cut];
+    let safe_slice = match slice.rfind('\n') {
+        Some(nl) if nl > budget / 2 => &slice[..nl],
+        _ => slice,
+    };
+    let out = format!("{safe_slice}{spill_note}");
+    let saved = full_text.len().saturating_sub(out.len());
+    (out, saved)
 }
 
 pub fn find_project_memory_dir(start: &Path, require_index: bool) -> Option<PathBuf> {
@@ -149,7 +279,6 @@ pub fn list_md_files_with_archive(
     out
 }
 
-/// Resolves a memory file by explicit path or short filename across project & global stores.
 pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFile> {
     let trimmed = file_arg.trim();
     if trimmed.is_empty() {
@@ -212,7 +341,6 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
     try_dir(&global_memory_dir(), "global")
 }
 
-/// Extracts cross-topic targets from an optional `Links: file-a.md, file-b.md` header in the first 15 lines.
 pub fn extract_links_header(content: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in content.lines().take(15) {
@@ -255,7 +383,6 @@ pub fn extract_links_header(content: &str) -> Vec<String> {
     out
 }
 
-/// Zero-regex UTF-8-safe scan for the first valid `20YY-MM-DD` ISO date in `text`.
 pub fn extract_iso_date(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     if bytes.len() < 10 {
@@ -287,13 +414,8 @@ pub fn extract_iso_date(text: &str) -> Option<&str> {
     None
 }
 
-/// Returns current UTC date formatted as YYYY-MM-DD using civil-from-days (zero chrono dep).
 pub fn today_iso() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
+    let days = (unix_now_secs() / 86_400) as i64;
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -304,15 +426,10 @@ pub fn days_since_iso(text: &str) -> Option<i64> {
     let m: u32 = slice[5..7].parse().ok()?;
     let d: u32 = slice[8..10].parse().ok()?;
     let target_days = days_from_civil(y, m, d);
-    let now_days = (SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur| dur.as_secs())
-        .unwrap_or(0)
-        / 86_400) as i64;
+    let now_days = (unix_now_secs() / 86_400) as i64;
     Some(now_days - target_days)
 }
 
-/// Parses duration strings like `90d`, `30`, `4w`, `3m`, `1y` into days.
 pub fn parse_duration_days(spec: &str) -> Option<i64> {
     let s = spec.trim().to_lowercase();
     if s.is_empty() {
@@ -333,7 +450,6 @@ pub fn parse_duration_days(spec: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|&n| n >= 0)
 }
 
-// Howard Hinnant's civil calendar algorithms (public domain).
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;

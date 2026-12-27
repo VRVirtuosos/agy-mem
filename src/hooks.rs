@@ -4,6 +4,7 @@ use crate::paths::{
     days_since_iso, extract_iso_date, find_project_memory_dir, global_memory_dir, read_clean,
 };
 use crate::secrets::{detect_secrets, is_memory_path};
+use crate::stats::{record_event, StatEvent};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -641,6 +642,7 @@ pub fn handle_secret_guard() {
     for (target_path, text) in targets {
         let hits = detect_secrets(&text);
         if !hits.is_empty() {
+            record_event(&StatEvent::secret_blocked("secret-guard"));
             let mut uniq: Vec<&str> = Vec::new();
             for h in hits {
                 if !uniq.contains(&h.label) {

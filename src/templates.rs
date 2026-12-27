@@ -1,7 +1,28 @@
+use serde_json::json;
+use std::path::Path;
+
+pub const LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#0F172A"/>
+  <rect x="28" y="24" width="72" height="80" rx="12" fill="none" stroke="url(#g)" stroke-width="10"/>
+  <line x1="44" y1="48" x2="84" y2="48" stroke="#E2E8F0" stroke-width="8" stroke-linecap="round"/>
+  <line x1="44" y1="68" x2="76" y2="68" stroke="#38BDF8" stroke-width="8" stroke-linecap="round"/>
+  <line x1="44" y1="88" x2="64" y2="88" stroke="#22C55E" stroke-width="8" stroke-linecap="round"/>
+</svg>
+"##;
+
 pub const PLUGIN_JSON: &str = r#"{
   "name": "agy-mem",
-  "version": "1.1.0",
-  "description": "Fast, single-binary Rust local Markdown AI memory engine for Antigravity: compact ~3ms SessionStart recall, RegexSet secret guard, BM25 + fuzzy search, section outline/read, structured writers, archive rotation, live token savings, and bundled agy-mem skill.",
+  "displayName": "agy-mem",
+  "version": "1.2.0",
+  "description": "Fast, single-binary Rust local Markdown AI memory engine for Antigravity: compact ~3ms SessionStart recall, RegexSet secret guard, optional warm memory_ops MCP tool, BM25 + fuzzy search, live stats ledger, and instant rollback.",
+  "logo": "assets/logo.svg",
+  "license": "MIT",
   "author": {
     "name": "VRVirtuosos",
     "url": "https://github.com/VRVirtuosos"
@@ -10,7 +31,20 @@ pub const PLUGIN_JSON: &str = r#"{
   "repository": {
     "type": "git",
     "url": "https://github.com/VRVirtuosos/agy-mem"
-  }
+  },
+  "keywords": [
+    "memory",
+    "markdown",
+    "rust",
+    "mcp",
+    "token-savings",
+    "bm25"
+  ],
+  "suggestedPrompts": [
+    "Show my live agy-mem token savings and cumulative stats",
+    "Save a lesson in project memory and update ACTIVE.md hand-off",
+    "Search both active and archived project memories"
+  ]
 }
 "#;
 
@@ -79,78 +113,85 @@ pub fn hooks_json() -> &'static str {
     }
 }
 
+pub fn mcp_config_json(bin_path: &Path, lazy: bool) -> String {
+    let cfg = json!({
+        "mcpServers": {
+            "mem": {
+                "command": bin_path.to_string_lossy(),
+                "args": ["mcp"],
+                "tools": {
+                    "memory_ops": {
+                        "eager": !lazy
+                    }
+                }
+            }
+        }
+    });
+    serde_json::to_string_pretty(&cfg).unwrap_or_default()
+}
+
+/// Strictly <900 chars (~210 est. tokens) covering Tier-1 read_file hygiene, warm MCP memory_ops, CLI, and bundled skill.
 pub const RULES_AGENTS_MD: &str = r#"# agy-mem Local AI Memory
 
 Plain-Markdown memory (`~/.gemini/memory/` global + `<workspace>/.agents/memory/` project). CLI: `~/.gemini/config/plugins/agy-mem/bin/agy-mem` (`.exe` on Windows).
 
-- **Recall:** Compact Global + Project indexes auto-inject at `SessionStart`. After `/compact`, read `.agents/memory/INDEX.md` via `read_file`. Read only needed sections (`outline`, `read --section`, `search`, `context`) — never dump all files.
-- **CLI:** `savings`, `outline`, `read --section`, `search [--include-archive]`, `context`, `lesson`, `handoff`, `archive`, `check`, `doctor`, `init`.
-- **Hygiene:** Caps: `INDEX` <=60, `ACTIVE` <=40, topics <=150 lines; date `YYYY-MM-DD`; no secrets (`PreToolUse` blocks). Read bundled `agy-mem` skill for full flags & `config.toml`.
+- **Recall (Tier-1):** Compact Global + Project indexes auto-inject at `SessionStart`. Keep single small memory reads (`INDEX.md`, short topics) on built-in `read_file` (6.7 ms). After `/compact`, read `.agents/memory/INDEX.md` via `read_file`.
+- **Warm MCP (`memory_ops`) / CLI:** Batch `savings`/`stats`, `outline`, `read_section`, `search [--include-archive]`, `context`, `lesson`, `handoff`, `archive`, `check`, `init`, `rollback` (zero PowerShell when MCP enabled).
+- **Hygiene:** Caps: `INDEX` <=60, `ACTIVE` <=40, topics <=150 lines; static `YYYY-MM-DD`; no secrets (`PreToolUse` blocks). Read bundled `agy-mem` skill for flags & `config.toml`.
 "#;
 
 pub const SKILL_AGY_MEM_MD: &str = r#"---
 name: agy-mem
-description: Operate the installed agy-mem Rust local Markdown AI memory engine. Use whenever the user asks for memory token savings, recording a lesson/gotcha, updating or clearing ACTIVE.md hand-offs, outlining or reading a specific memory section, searching active or archived memories, archiving old dated entries, linting or troubleshooting memory health (check/doctor), initializing project memory, or configuring ~/.gemini/memory/config.toml.
+description: Operate the installed agy-mem Rust local Markdown AI memory engine. Use whenever the user asks for memory token savings or live stats, recording a lesson/gotcha, updating or clearing ACTIVE.md hand-offs, outlining or reading a specific memory section, searching active or archived memories, archiving old dated entries, linting or troubleshooting memory health (check/doctor), rolling back legacy plugins, initializing project memory, or configuring ~/.gemini/memory/config.toml.
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
-# agy-mem Operator Skill (v1.1.0)
+# agy-mem Operator Skill (v1.2.0)
 
-Use this skill whenever the user asks to inspect, query, measure, update, archive, or configure local AI memory via **`agy-mem`**.
+Use this skill whenever the user asks to inspect, query, measure, update, archive, roll back, or configure local AI memory via **`agy-mem`**.
 
-## Binary Path
+## Preferred Execution Path
+- **Single small memory reads (`INDEX.md`, short topics):** Always use built-in **`read_file`** (Tier-1 local allowlist, 6.7 ms, zero cloud check).
+- **Warm batched mutations, search, stats & archive (zero PowerShell):** Use MCP **`mcp_agy-mem_mem_memory_ops`** when mounted (or fall back to the CLI binary below if installed with `--no-mcp` or inside `/swarm` workers).
+
+## Binary Path (CLI / `--no-mcp` / Swarm Workers)
 - **Windows (PowerShell):** `& "$env:USERPROFILE\.gemini\config\plugins\agy-mem\bin\agy-mem.exe"` (or `%USERPROFILE%\.gemini\memory\agy-mem.cmd`)
 - **macOS / Linux:** `"$HOME/.gemini/config/plugins/agy-mem/bin/agy-mem"`
 
-Always pass the active workspace path (quoted if it contains spaces) as `[workspace]` so project memory resolves accurately even when the shell starts elsewhere.
+## Plain-English Request -> MCP Action or CLI Command
 
-## Plain-English Request -> Exact Command
-
-| User Request | Command to Run |
+| User Request | MCP `memory_ops` Action / CLI Command |
 | :--- | :--- |
-| "Show my memory token savings" / "How many tokens is agy-mem saving?" | `agy-mem savings "<workspace>"` (add `--json` for raw metrics) |
-| "Outline `<file>` in memory" / "What sections are in `<file>`?" | `agy-mem outline "<file>" "<workspace>"` |
-| "Read the `<heading>` section from `<file>`" | `agy-mem read "<file>" --section "<heading>" "<workspace>"` |
-| "Search memory for `<query>`" | `agy-mem search "<query>" "<workspace>"` (add `--include-archive` to include archived notes) |
-| "Pull memory context for `<query>`" | `agy-mem context "<query>" "<workspace>" --max-chars 1200` |
-| "Save / record a lesson about ..." | `agy-mem lesson "<symptom>" "<root cause>" "<permanent fix>" "<workspace>"` |
-| "Update my hand-off / save where we left off" | `agy-mem handoff "<workspace>" --status active --goal "<goal>" --next "<step 1>" --next "<step 2>" --blockers "<none or detail>"` |
-| "Mark hand-off idle / clear ACTIVE.md" | `agy-mem handoff "<workspace>" --status idle` |
-| "Preview archiving old memory entries" | `agy-mem archive --all "<workspace>" --older-than 90d --dry-run` |
-| "Archive old entries from `<file>` / all memory files" | `agy-mem archive "<file>" "<workspace>" --older-than 90d` (or `--all`; always confirm or run `--dry-run` first) |
-| "Check memory health / lint / find broken links or stale notes" | `agy-mem check "<workspace>"` |
-| "Run memory diagnostics / verify hooks" | `agy-mem doctor "<workspace>"` |
-| "Initialize memory for this project" | `agy-mem init "<workspace>"` |
-
-## Cross-Topic `Links:` Header
-Topic files may declare related files near the top (within the first 15 lines):
-
-```markdown
-Links: infra-beta-prod.md, lessons-and-gotchas.md
-```
-
-- `agy-mem context` surfaces these as a 1-line `Related:` hint so follow-up reads stay targeted.
-- `agy-mem check` validates every `Links:` target and flags broken links as errors.
+| "Show my memory token savings / live stats" | MCP `ops:[{action:"savings"}]` or `agy-mem stats "<ws>"` (`--reset` clears ledger) |
+| "Outline `<file>` in memory" | MCP `ops:[{action:"outline", file:"<file>"}]` or `agy-mem outline "<file>" "<ws>"` |
+| "Read the `<heading>` section from `<file>`" | MCP `ops:[{action:"read_section", file:"<file>", section:"<heading>"}]` or `agy-mem read "<file>" --section "<heading>" "<ws>"` |
+| "Search memory for `<query>`" | MCP `ops:[{action:"search", query:"<q>", includeArchive:false}]` or `agy-mem search "<q>" "<ws>" [--include-archive]` |
+| "Pull memory context for `<query>`" | MCP `ops:[{action:"context", query:"<q>", maxChars:1200}]` or `agy-mem context "<q>" "<ws>" --max-chars 1200` |
+| "Save / record a lesson about ..." | MCP `ops:[{action:"lesson", symptom:"...", cause:"...", fix:"..."}]` or `agy-mem lesson "..." "..." "..." "<ws>"` |
+| "Update hand-off / mark memory idle" | MCP `ops:[{action:"handoff", status:"active|idle", goal:"...", next:[...], blockers:"..."}]` |
+| "Preview archiving old memory entries" | MCP `ops:[{action:"archive", all:true, olderThan:"90d", dryRun:true}]` |
+| "Check memory health / lint" | MCP `ops:[{action:"check"}]` or `agy-mem check "<ws>"` |
+| "Run full diagnostics / verify hooks & MCP" | `agy-mem doctor "<ws>"` |
+| "Switch to hooks-only or lazy MCP" | `agy-mem install --no-mcp` or `agy-mem install --lazy` |
+| "Restore backed-up legacy plugin" | `agy-mem rollback` |
 
 ## Optional Configuration (`~/.gemini/memory/config.toml`)
-Create or edit `~/.gemini/memory/config.toml` (or `$ANTIGRAVITY_MEMORY_HOME/config.toml`) to customize behavior without rebuilding:
-
 ```toml
-inject_format = "compact"       # "compact" (default, ~70% fewer tokens) or "markdown" (v1.0 tables)
-max_inject_chars = 3500         # Hard SessionStart char budget (500..16000)
-inject_active = true            # Include non-IDLE ACTIVE.md at SessionStart
-stale_topic_days = 45           # Age in days before topic files trigger stale warnings
-stale_active_days = 7           # Age in days before ACTIVE.md flags [STALE HAND-OFF]
-default_context_max_chars = 1200 # Default char cap for `agy-mem context` expanded match
+inject_format = "compact"        # "compact" (default, ~70% fewer tokens) or "markdown"
+max_inject_chars = 3500          # Hard SessionStart char budget (500..16000)
+inject_active = true             # Include non-IDLE ACTIVE.md at SessionStart
+stale_topic_days = 45            # Age in days before topic files trigger stale warnings
+stale_active_days = 7            # Age in days before ACTIVE.md flags [STALE HAND-OFF]
+default_context_max_chars = 1200 # Default char cap for `context` expanded match
+max_output_bytes = 8800          # Inline UTF-8 byte cap before spilling to cache
+enable_spill = true              # Auto-spill >8.8 KB MCP outputs (24h lazy cleanup)
+stats_tracking = true            # Append live deltas to ~/.gemini/cache/agy-mem/stats.jsonl
 ```
 
-Unknown keys or invalid values never break `SessionStart`; run `agy-mem doctor` or `agy-mem check` to inspect config warnings.
-
 ## Safety & Presentation Rules
-- **Never store secrets** (API keys, passwords, JWTs, PEM keys, DB URLs with passwords) — `lesson`, `handoff`, and the `PreToolUse` hook automatically block secret writes.
-- When running `agy-mem archive`, preview with `--dry-run` first unless the user explicitly asked to archive immediately.
-- When reporting `agy-mem savings`, present the live numbers directly (Full Dump vs. v1.0 Markdown vs. v1.1 Compact, per-lookup savings, and 10/50/100-session projections) clearly labeled as estimated tokens (`~4 chars/token`).
+- **Never store secrets** — blocked automatically by `PreToolUse`, `lesson`, and `handoff` (and counted in `stats`).
+- Always preview `archive` with `dryRun: true` first unless the user explicitly asked to archive immediately.
 "#;
 
 pub fn global_index_md(today: &str) -> String {

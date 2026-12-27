@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -103,7 +103,7 @@ fn run_installed_hook(sb: &Sandbox, plugin_dir: &Path, sub: &str, payload: &Valu
 }
 
 #[test]
-fn install_upgrade_skill_replace_node_doctor_and_uninstall() {
+fn install_upgrade_skill_replace_node_doctor_rollback_and_uninstall() {
     let sb = Sandbox::new("install");
     let old_node_dir = sb
         .gemini_home
@@ -111,36 +111,100 @@ fn install_upgrade_skill_replace_node_doctor_and_uninstall() {
         .join("plugins")
         .join("antigravity-memory-layer");
     fs::create_dir_all(&old_node_dir).unwrap();
-    fs::write(old_node_dir.join("plugin.json"), "{}").unwrap();
+    fs::write(old_node_dir.join("plugin.json"), r#"{"name":"antigravity-memory-layer"}"#).unwrap();
 
     let (code, stdout, stderr) = run_bin(&sb, &["install", "--replace-node"], None);
     assert_eq!(code, 0, "stderr={stderr}\nstdout={stdout}");
     assert!(stdout.contains("STATUS: READY"), "stdout={stdout}");
     assert!(stdout.contains("[PASS] Bundled skill"), "stdout={stdout}");
+    assert!(stdout.contains("[PASS] MCP stdio server"), "stdout={stdout}");
     assert!(!old_node_dir.exists(), "old Node plugin should be removed");
+    let backup_manifest = sb
+        .gemini_home
+        .join("cache")
+        .join("agy-mem")
+        .join("rollback")
+        .join("antigravity-memory-layer")
+        .join("plugin.json");
+    assert!(backup_manifest.is_file(), "old Node plugin should be backed up for rollback");
 
     let plugin_dir = sb.gemini_home.join("config").join("plugins").join("agy-mem");
     assert!(plugin_dir.join("plugin.json").is_file());
     assert!(plugin_dir.join("hooks.json").is_file());
+    assert!(plugin_dir.join("mcp_config.json").is_file());
+    assert!(plugin_dir.join("assets").join("logo.svg").is_file());
     assert!(plugin_dir.join("rules").join("AGENTS.md").is_file());
+
+    let pjson: Value =
+        serde_json::from_str(&fs::read_to_string(plugin_dir.join("plugin.json")).unwrap()).unwrap();
+    assert_eq!(pjson["displayName"].as_str(), Some("agy-mem"));
+    assert_eq!(pjson["logo"].as_str(), Some("assets/logo.svg"));
+    assert_eq!(pjson["license"].as_str(), Some("MIT"));
+    assert!(pjson["keywords"].as_array().unwrap().len() >= 3);
+    assert!(pjson["suggestedPrompts"].as_array().unwrap().len() >= 3);
+
+    let mcp_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(plugin_dir.join("mcp_config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        mcp_cfg["mcpServers"]["mem"]["tools"]["memory_ops"]["eager"].as_bool(),
+        Some(true)
+    );
+
     let skill_path = plugin_dir.join("skills").join("agy-mem").join("SKILL.md");
     assert!(skill_path.is_file());
     let skill_text = fs::read_to_string(&skill_path).unwrap();
     assert!(skill_text.contains("name: agy-mem"));
-    assert!(skill_text.contains("agy-mem savings"));
+    assert!(skill_text.contains("memory_ops"));
 
     // Rules file must remain compact (< 900 chars)
     let rules_text = fs::read_to_string(plugin_dir.join("rules").join("AGENTS.md")).unwrap();
-    assert!(rules_text.chars().count() < 900, "rules too big: {}", rules_text.chars().count());
+    assert!(
+        rules_text.chars().count() < 900,
+        "rules too big: {}",
+        rules_text.chars().count()
+    );
 
-    // Customize preferences.md and re-install -> must preserve user edits
+    // Customize preferences.md and re-install with --lazy -> preserves edits & sets eager: false
     let pref = sb.mem_home.join("preferences.md");
     fs::write(&pref, "# My Prefs\n_Last updated: 2026-12-27_\nPreserve me!\n").unwrap();
-    let (code2, _, stderr2) = run_bin(&sb, &["install"], None);
-    assert_eq!(code2, 0, "stderr={stderr2}");
+    let (code_lazy, _, stderr_lazy) = run_bin(&sb, &["install", "--lazy", "--skip-doctor"], None);
+    assert_eq!(code_lazy, 0, "stderr={stderr_lazy}");
     assert!(fs::read_to_string(&pref).unwrap().contains("Preserve me!"));
+    let mcp_lazy: Value =
+        serde_json::from_str(&fs::read_to_string(plugin_dir.join("mcp_config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        mcp_lazy["mcpServers"]["mem"]["tools"]["memory_ops"]["eager"].as_bool(),
+        Some(false)
+    );
 
-    // Uninstall removes plugin (including skill) but preserves user memories
+    // Re-install with --no-mcp -> explicitly deletes stale mcp_config.json & reports 0 B MCP schema
+    let (code_nomcp, out_nomcp, stderr_nomcp) = run_bin(&sb, &["install", "--no-mcp"], None);
+    assert_eq!(code_nomcp, 0, "stderr={stderr_nomcp}\nstdout={out_nomcp}");
+    assert!(
+        !plugin_dir.join("mcp_config.json").exists(),
+        "stale mcp_config.json must be removed on --no-mcp"
+    );
+    let (_, sv_nomcp, _) = run_bin(
+        &sb,
+        &["savings", sb.project_dir.to_str().unwrap(), "--json"],
+        None,
+    );
+    let sv_json: Value = serde_json::from_str(&sv_nomcp).unwrap();
+    assert_eq!(sv_json["rules_overhead"]["mcp_enabled"].as_bool(), Some(false));
+    assert_eq!(sv_json["rules_overhead"]["mcp_schema_bytes"].as_u64(), Some(0));
+
+    // Rollback restores antigravity-memory-layer and removes agy-mem while preserving user memories
+    let (code_rb, out_rb, err_rb) = run_bin(&sb, &["rollback"], None);
+    assert_eq!(code_rb, 0, "stderr={err_rb}\nstdout={out_rb}");
+    assert!(!plugin_dir.exists(), "rollback should remove agy-mem plugin");
+    assert!(old_node_dir.join("plugin.json").is_file(), "rollback should restore Node plugin");
+    assert!(pref.is_file(), "rollback must preserve user memories");
+
+    // Re-install & uninstall cleanly
+    let (code2, _, stderr2) = run_bin(&sb, &["install", "--skip-doctor"], None);
+    assert_eq!(code2, 0, "stderr={stderr2}");
     let (code3, _, stderr3) = run_bin(&sb, &["uninstall"], None);
     assert_eq!(code3, 0, "stderr={stderr3}");
     assert!(!plugin_dir.exists());
@@ -507,5 +571,157 @@ fn lesson_handoff_and_archive_workflows() {
     assert_eq!(
         parsed_yes["results"][0]["file"].as_str(),
         Some("archive/lessons-and-gotchas.md")
+    );
+}
+
+fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Value {
+    let mut content_len = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read lsp header");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(rest) = trimmed.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_len = rest.trim().parse().expect("valid content-length");
+        }
+    }
+    let mut body = vec![0u8; content_len];
+    reader.read_exact(&mut body).expect("read lsp body");
+    serde_json::from_slice(&body).expect("valid lsp json")
+}
+
+#[test]
+fn mcp_dual_framing_memory_ops_stats_ledger_and_shared_config() {
+    let sb = Sandbox::new("mcp");
+    let (ic, _, ierr) = run_bin(&sb, &["install", "--skip-doctor"], None);
+    assert_eq!(ic, 0, "stderr={ierr}");
+    let ws = sb.project_dir.to_str().unwrap();
+    let (init_c, _, init_err) = run_bin(&sb, &["init", ws], None);
+    assert_eq!(init_c, 0, "stderr={init_err}");
+
+    // 1. Shared ecosystem config.toml keys must emit ZERO config warnings
+    fs::write(
+        sb.mem_home.join("config.toml"),
+        "inject_format = \"compact\"\nmax_output_bytes = 8800\nenable_spill = true\nstats_tracking = true\nsnapshot_max_chars = 700\n",
+    )
+    .unwrap();
+    let (dc, d_out, _) = run_bin(&sb, &["doctor", ws], None);
+    assert_eq!(dc, 0, "d_out={d_out}");
+    assert!(
+        !d_out.contains("unknown setting"),
+        "shared config keys should not warn: {d_out}"
+    );
+
+    // 2. Spawn warm MCP stdio server and verify dual framing (Content-Length + NDJSON)
+    let mut child = Command::new(bin_path())
+        .arg("mcp")
+        .env("GEMINI_HOME", &sb.gemini_home)
+        .env("ANTIGRAVITY_MEMORY_HOME", &sb.mem_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn agy-mem mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // 2a. LSP Content-Length framed initialize
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test" } }
+    })
+    .to_string();
+    write!(stdin, "Content-Length: {}\r\n\r\n{}", init_req.len(), init_req).unwrap();
+    stdin.flush().unwrap();
+    let init_resp = read_lsp_frame(&mut reader);
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "agy-mem");
+    assert_eq!(init_resp["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+
+    // 2b. NDJSON framed tools/list -> exactly 1 tool (`memory_ops`), schema <= 1000 B
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let tools_resp: Value = serde_json::from_str(line.trim()).expect("ndjson tools/list");
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"].as_str(), Some("memory_ops"));
+    let schema_bytes = serde_json::to_string(tools).unwrap().len();
+    assert!(
+        schema_bytes <= 1000,
+        "MCP tool schema exceeded 1000 B cap: {schema_bytes} B"
+    );
+
+    // 2c. NDJSON tools/call with JSON-stringified `ops` array (testing vec_or_json_string + 5 batched ops)
+    let stringified_ops = json!([
+        { "action": "lesson", "symptom": "MCP batch test", "cause": "Need fast write", "fix": "Use memory_ops" },
+        { "action": "handoff", "status": "active", "goal": "Verify v1.2.0", "next": ["Ship release"], "blockers": "None" },
+        { "action": "archive", "all": true, "olderThan": "90d", "dryRun": true },
+        { "action": "check" },
+        { "action": "savings" }
+    ])
+    .to_string();
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "memory_ops",
+            "arguments": {
+                "cwd": ws,
+                "ops": stringified_ops,
+                "toolSummary": "Batched memory test"
+            }
+        }
+    });
+    writeln!(stdin, "{call_req}").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let call_resp: Value = serde_json::from_str(line.trim()).expect("ndjson tools/call");
+    assert_ne!(call_resp["result"]["isError"].as_bool(), Some(true), "resp={call_resp}");
+    let body_text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(body_text.contains("Op1 [lesson]"), "body={body_text}");
+    assert!(body_text.contains("Op2 [handoff]"), "body={body_text}");
+    assert!(body_text.contains("Op3 [archive]"), "body={body_text}");
+    assert!(body_text.contains("Op4 [check]"), "body={body_text}");
+    assert!(body_text.contains("Op5 [savings]"), "body={body_text}");
+
+    drop(stdin);
+    let _ = child.wait();
+
+    // 3. Verify `stats` alias + live cumulative ledger recorded batched call & Tier-2 avoidances
+    let (sc, s_out, s_err) = run_bin(&sb, &["stats", ws, "--json"], None);
+    assert_eq!(sc, 0, "stderr={s_err}");
+    let s_json: Value = serde_json::from_str(&s_out).unwrap();
+    assert_eq!(s_json["rules_overhead"]["mcp_enabled"].as_bool(), Some(true));
+    assert!(s_json["rules_overhead"]["mcp_schema_bytes"].as_u64().unwrap() > 0);
+    assert!(s_json["live_cumulative"]["total_calls"].as_u64().unwrap() >= 1);
+    assert!(s_json["live_cumulative"]["total_logical_ops"].as_u64().unwrap() >= 5);
+    assert!(s_json["live_cumulative"]["tier2_reviews_avoided"].as_u64().unwrap() >= 4);
+
+    // 4. Verify `stats --reset` zeroes the ledger cleanly
+    let (rc, r_out, r_err) = run_bin(&sb, &["stats", "--reset"], None);
+    assert_eq!(rc, 0, "stderr={r_err}\nstdout={r_out}");
+    let (_, s_after, _) = run_bin(&sb, &["stats", ws, "--json"], None);
+    let s_after_json: Value = serde_json::from_str(&s_after).unwrap();
+    assert_eq!(s_after_json["live_cumulative"]["total_calls"].as_u64(), Some(0));
+
+    // 5. Verify doctor warns cleanly if `agy-fast-mem` plugin manifest is also active
+    let afm_dir = sb.gemini_home.join("config").join("plugins").join("agy-fast-mem");
+    fs::create_dir_all(&afm_dir).unwrap();
+    fs::write(afm_dir.join("plugin.json"), r#"{"name":"agy-fast-mem"}"#).unwrap();
+    let (dc2, d_out2, _) = run_bin(&sb, &["doctor", ws], None);
+    assert_eq!(dc2, 0, "d_out2={d_out2}");
+    assert!(
+        d_out2.contains("agy-fast-mem"),
+        "doctor should warn about active agy-fast-mem dual-hook conflict: {d_out2}"
     );
 }

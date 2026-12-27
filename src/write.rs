@@ -1,8 +1,9 @@
 use crate::paths::{
-    days_since_iso, extract_iso_date, find_project_memory_dir, list_md_files, read_clean,
-    today_iso,
+    atomic_write_str, days_since_iso, extract_iso_date, find_project_memory_dir, list_md_files,
+    read_clean, today_iso,
 };
 use crate::secrets::detect_secrets;
+use crate::stats::{record_event, StatEvent};
 use crate::templates;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,17 +17,6 @@ fn require_project_mem_dir(workspace: &Path) -> Result<PathBuf, String> {
         workspace.display(),
         workspace.display()
     ))
-}
-
-fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
-    let tmp = path.with_extension("md.tmp");
-    if fs::write(&tmp, content).is_ok() {
-        if fs::rename(&tmp, path).is_ok() {
-            return Ok(());
-        }
-        let _ = fs::remove_file(&tmp);
-    }
-    fs::write(path, content).map_err(|e| format!("Failed writing {}: {e}", path.display()))
 }
 
 fn normalize_symptom(s: &str) -> String {
@@ -75,7 +65,7 @@ fn refresh_last_updated(content: &str, today: &str) -> String {
     joined
 }
 
-pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Result<(), String> {
+pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Result<String, String> {
     let sym = symptom.trim();
     let cau = cause.trim();
     let fx = fix.trim();
@@ -89,6 +79,7 @@ pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Re
 
     let hits = detect_secrets(&entry);
     if !hits.is_empty() {
+        record_event(&StatEvent::secret_blocked("lesson"));
         let labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
         return Err(format!(
             "Blocked potential secret ({}) from being written to lessons-and-gotchas.md.",
@@ -104,11 +95,11 @@ pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Re
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "project".into());
 
-    let existing = read_clean(&target).unwrap_or_else(|| templates::project_lessons_md(&proj_name, &today));
+    let existing =
+        read_clean(&target).unwrap_or_else(|| templates::project_lessons_md(&proj_name, &today));
     let sym_norm = normalize_symptom(sym);
     if has_duplicate_symptom(&existing, &sym_norm) {
-        println!("Already recorded (duplicate symptom): **{sym}**");
-        return Ok(());
+        return Ok(format!("Already recorded (duplicate symptom): **{sym}**"));
     }
 
     let mut next_body = refresh_last_updated(&existing, &today);
@@ -118,9 +109,8 @@ pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Re
     next_body.push_str(&entry);
     next_body.push('\n');
 
-    atomic_write(&target, &next_body)?;
-    println!("Recorded lesson in {}:\n  {entry}", target.display());
-    Ok(())
+    atomic_write_str(&target, &next_body)?;
+    Ok(format!("Recorded lesson in {}:\n  {entry}", target.display()))
 }
 
 pub fn cmd_handoff(
@@ -129,7 +119,7 @@ pub fn cmd_handoff(
     goal: Option<&str>,
     next_items: &[String],
     blockers: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let st_low = status.trim().to_lowercase();
     if st_low != "active" && st_low != "idle" {
         return Err("Invalid --status value. Expected `active` or `idle`.".into());
@@ -184,6 +174,7 @@ pub fn cmd_handoff(
 
     let hits = detect_secrets(&body);
     if !hits.is_empty() {
+        record_event(&StatEvent::secret_blocked("handoff"));
         let labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
         return Err(format!(
             "Blocked potential secret ({}) from being written to ACTIVE.md.",
@@ -192,14 +183,13 @@ pub fn cmd_handoff(
     }
 
     let target = mem_dir.join("ACTIVE.md");
-    atomic_write(&target, &body)?;
-    println!(
+    atomic_write_str(&target, &body)?;
+    Ok(format!(
         "Updated {} -> Status: {} ({} lines)",
         target.display(),
         if st_low == "idle" { "IDLE" } else { "ACTIVE" },
         body.lines().count()
-    );
-    Ok(())
+    ))
 }
 
 fn dated_bullet_iso(line: &str) -> Option<&str> {
@@ -222,7 +212,7 @@ pub fn cmd_archive(
     workspace: &Path,
     older_than_days: i64,
     dry_run: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if !all && target_file.is_none() {
         return Err(
             "Specify a filename or `--all`: agy-mem archive <file|--all> [workspace] [--older-than 90d] [--dry-run]"
@@ -258,6 +248,7 @@ pub fn cmd_archive(
     let today = today_iso();
     let archive_dir = mem_dir.join("archive");
     let mut total_moved = 0usize;
+    let mut out_lines = Vec::new();
 
     for (rel_name, path) in candidates {
         let Some(content) = read_clean(&path) else {
@@ -280,10 +271,10 @@ pub fn cmd_archive(
                 moved_entries += 1;
                 archived.push(line.to_string());
                 i += 1;
-                // Preserve any indented continuation lines belonging to this bullet
                 while i < lines.len() {
                     let next = lines[i];
-                    if (next.starts_with("  ") || next.starts_with('\t')) && !next.trim().is_empty() {
+                    if (next.starts_with("  ") || next.starts_with('\t')) && !next.trim().is_empty()
+                    {
                         archived.push(next.to_string());
                         i += 1;
                     } else {
@@ -302,11 +293,11 @@ pub fn cmd_archive(
         total_moved += moved_entries;
 
         if dry_run {
-            println!(
+            out_lines.push(format!(
                 "[DRY RUN] Would archive {moved_entries} entry(ies) from {rel_name} -> archive/{rel_name} (older than {older_than_days}d)"
-            );
+            ));
             for preview in archived.iter().take(5) {
-                println!("  {preview}");
+                out_lines.push(format!("  {preview}"));
             }
             continue;
         }
@@ -314,8 +305,8 @@ pub fn cmd_archive(
         fs::create_dir_all(&archive_dir)
             .map_err(|e| format!("Failed creating {}: {e}", archive_dir.display()))?;
         let dest = archive_dir.join(&rel_name);
-        let mut arch_body = read_clean(&dest)
-            .unwrap_or_else(|| format!("# Archived Memory — {rel_name}\n"));
+        let mut arch_body =
+            read_clean(&dest).unwrap_or_else(|| format!("# Archived Memory — {rel_name}\n"));
         if !arch_body.ends_with('\n') {
             arch_body.push('\n');
         }
@@ -324,25 +315,29 @@ pub fn cmd_archive(
             arch_body.push_str(l);
             arch_body.push('\n');
         }
-        atomic_write(&dest, &arch_body)?;
+        atomic_write_str(&dest, &arch_body)?;
 
         let mut kept_body = kept.join("\n");
         if !kept_body.ends_with('\n') {
             kept_body.push('\n');
         }
         let kept_body = refresh_last_updated(&kept_body, &today);
-        atomic_write(&path, &kept_body)?;
+        atomic_write_str(&path, &kept_body)?;
 
-        println!(
+        out_lines.push(format!(
             "Archived {moved_entries} entry(ies) from {rel_name} -> {} (older than {older_than_days}d)",
             dest.display()
-        );
+        ));
     }
 
     if total_moved == 0 {
-        println!("No dated entries older than {older_than_days}d found to archive.");
+        out_lines.push(format!(
+            "No dated entries older than {older_than_days}d found to archive."
+        ));
     } else if dry_run {
-        println!("Dry run complete: {total_moved} total entry(ies) eligible for archiving.");
+        out_lines.push(format!(
+            "Dry run complete: {total_moved} total entry(ies) eligible for archiving."
+        ));
     }
-    Ok(())
+    Ok(out_lines.join("\n"))
 }

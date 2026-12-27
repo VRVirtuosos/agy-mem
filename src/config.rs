@@ -9,6 +9,9 @@ pub struct Config {
     pub stale_topic_days: i64,
     pub stale_active_days: i64,
     pub default_context_max_chars: usize,
+    pub max_output_bytes: usize,
+    pub enable_spill: bool,
+    pub stats_tracking: bool,
     pub warnings: Vec<String>,
     pub source_path: Option<PathBuf>,
 }
@@ -22,6 +25,9 @@ impl Default for Config {
             stale_topic_days: 45,
             stale_active_days: 7,
             default_context_max_chars: 1200,
+            max_output_bytes: 8800,
+            enable_spill: true,
+            stats_tracking: true,
             warnings: Vec::new(),
             source_path: None,
         }
@@ -53,9 +59,17 @@ fn unquote(raw: &str) -> String {
     }
 }
 
+fn parse_bool(val: &str) -> Option<bool> {
+    match val.trim().to_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 impl Config {
     /// Loads optional `<global_memory>/config.toml` using a zero-dependency key=value parser.
-    /// Never fails or panics — records any syntax/key problems into `warnings`.
+    /// Recognizes shared `agy-fast-mem` ecosystem keys cleanly without emitting false warnings.
     pub fn load() -> Self {
         let mut cfg = Self::default();
         let path = global_memory_dir().join("config.toml");
@@ -95,10 +109,9 @@ impl Config {
                         "config.toml:{line_no}: max_inject_chars must be an integer (got \"{val}\")"
                     )),
                 },
-                "inject_active" => match val.to_lowercase().as_str() {
-                    "true" | "1" | "yes" => cfg.inject_active = true,
-                    "false" | "0" | "no" => cfg.inject_active = false,
-                    _ => cfg.warnings.push(format!(
+                "inject_active" => match parse_bool(&val) {
+                    Some(b) => cfg.inject_active = b,
+                    None => cfg.warnings.push(format!(
                         "config.toml:{line_no}: inject_active must be true or false (got \"{val}\")"
                     )),
                 },
@@ -120,10 +133,29 @@ impl Config {
                         "config.toml:{line_no}: default_context_max_chars must be an integer (got \"{val}\")"
                     )),
                 },
+                "max_output_bytes" => match val.parse::<usize>() {
+                    Ok(n) => cfg.max_output_bytes = n.clamp(2000, 32_000),
+                    Err(_) => cfg.warnings.push(format!(
+                        "config.toml:{line_no}: max_output_bytes must be an integer (got \"{val}\")"
+                    )),
+                },
+                "enable_spill" => match parse_bool(&val) {
+                    Some(b) => cfg.enable_spill = b,
+                    None => cfg.warnings.push(format!(
+                        "config.toml:{line_no}: enable_spill must be true or false (got \"{val}\")"
+                    )),
+                },
+                "stats_tracking" => match parse_bool(&val) {
+                    Some(b) => cfg.stats_tracking = b,
+                    None => cfg.warnings.push(format!(
+                        "config.toml:{line_no}: stats_tracking must be true or false (got \"{val}\")"
+                    )),
+                },
+                // Shared ecosystem key used by agy-fast-mem; accepted cleanly without false warnings.
+                "snapshot_max_chars" => {}
                 other => {
-                    cfg.warnings.push(format!(
-                        "config.toml:{line_no}: unknown setting `{other}`"
-                    ));
+                    cfg.warnings
+                        .push(format!("config.toml:{line_no}: unknown setting `{other}`"));
                 }
             }
         }

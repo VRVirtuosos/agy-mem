@@ -2,7 +2,9 @@
 
 **Single-binary Rust local Markdown AI memory engine for Google Antigravity** (Windows, macOS, Linux).
 
-Fast, zero-runtime-dependency persistent memory using plain Markdown files (`~/.gemini/memory/` + `<workspace>/.agents/memory/`): **~3–10 ms hooks**, **compact wire `SessionStart` recall (~70% fewer startup tokens)**, **live token-savings reporting (`agy-mem savings`)**, **Okapi BM25 + fuzzy search**, **targeted section outlines & reads**, **1-command structured writers (`lesson`, `handoff`, `archive`)**, **single-pass `RegexSet` secret-leak guard**, and a **bundled on-demand Antigravity skill** so you can trigger every feature in plain English.
+Fast, zero-runtime-dependency persistent memory using plain Markdown files (`~/.gemini/memory/` + `<workspace>/.agents/memory/`): **~3–10 ms hooks**, **compact wire `SessionStart` recall (~70% fewer startup tokens)**, **optional warm single-tool MCP server (`memory_ops`, `<= 1 KB` schema, zero PowerShell)**, **live cumulative token & time savings ledger (`agy-mem stats` / `savings`)**, **Okapi BM25 + fuzzy search**, **targeted section outlines & reads**, **1-command structured writers (`lesson`, `handoff`, `archive`)**, **single-pass `RegexSet` secret-leak guard**, **lock-safe Windows upgrades + 2-second `rollback`**, and **zero-hint `agy plugin validate --strict` compliance**.
+
+> **Want fast codebase search, symbol outlines, atomic edits, AND local memory in one plugin?** Check out our unified Rust sister plugin [**`VRVirtuosos/agy-fast-mem`**](https://github.com/VRVirtuosos/agy-fast-mem), which combines `agy-mem` with an in-process Rust `ripgrep` code acceleration engine in a single binary. Keep **`agy-mem`** if you want lightweight standalone memory only.
 
 Optional high-speed Rust companion to [`antigravity-memory-layer`](https://github.com/VRVirtuosos/antigravity-memory-layer) (100% identical Markdown store format — switch either direction anytime). See [CHANGELOG.md](CHANGELOG.md) for detailed release notes.
 
@@ -10,37 +12,57 @@ Optional high-speed Rust companion to [`antigravity-memory-layer`](https://githu
 
 ## Why `agy-mem`?
 
-| Feature | Node.js Edition (`antigravity-memory-layer`) | Rust Edition (`agy-mem v1.1+`) |
+| Feature | Node.js Edition (`antigravity-memory-layer`) | Rust Edition (`agy-mem v1.2+`) |
 | :--- | :--- | :--- |
-| **Runtime Dependencies** | Node.js 20+ | **None** — single self-contained binary (~1.1–1.2 MB) |
-| **`SessionStart` Hook Latency** | ~100–130 ms | **~3–10 ms** (zero-regex cold path) |
+| **Runtime Dependencies** | Node.js 20+ | **None** — single self-contained binary (~1.25 MB) |
+| **`SessionStart` Hook Latency** | ~100–130 ms | **~3–10 ms** (zero-regex, 100% read-only) |
 | **`SessionStart` Token Footprint** | Raw Markdown tables (~700 est. tok) | **Compact Wire Format (~210 est. tok, −70%)** |
+| **Warm Batch Execution** | Shell / PowerShell spawns | **Optional warm `memory_ops` MCP tool** (1–10 ops/call, zero PowerShell, or `--no-mcp` for 0 B schema) |
 | **`PreToolUse` Secret Guard** | Per-rule JS regex loop (~60–90 ms) | **Single-pass Rust `RegexSet` (~2–6 ms)** |
 | **Search & Targeted Reads** | Keyword scorer | **Okapi BM25 + fuzzy search**, `outline`, `read --section`, bounded `context` |
-| **Maintenance & Rotation** | Manual Markdown edits | **1-command `lesson`, `handoff`, `archive --older-than 90d`** |
-| **Token Savings Visibility** | — | **Built-in `agy-mem savings` + inline `doctor`/`read`/`context` stats** |
-| **Plain-English AI Discovery** | Rules only | **Lean `rules/AGENTS.md` (~195 tok) + bundled on-demand `agy-mem` skill** |
+| **Maintenance & Safety** | Manual Markdown edits | **1-command `lesson`, `handoff`, `archive`**, lock-safe Windows upgrades & **2-second `rollback`** |
+| **Token & Time Visibility** | — | **Live `agy-mem stats` / `savings` + cumulative `stats.jsonl` ledger** |
+| **Strict Plugin Validation** | Basic manifest | **Zero-hint `agy plugin validate --strict`** (embedded SVG logo + full metadata) |
 
 ---
 
 ## Quick Install (Windows — No Git, No Node, No Rust Needed)
 
 ```powershell
+# Default: Hooks + warm `memory_ops` MCP tool (~114 est. tokens schema, zero PowerShell)
 irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1 | iex
+```
+
+Prefer **hooks-only mode (`0 B` MCP schema)** or **lazy MCP loading**?
+
+```powershell
+# Hooks-only mode (no MCP server registered, 0 B schema overhead)
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1))) -NoMcp
+
+# Lazy MCP mode (`memory_ops` registered with eager: false)
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1))) -Lazy
 ```
 
 Or download the binary for your OS from [**GitHub Releases**](https://github.com/VRVirtuosos/agy-mem/releases/latest) and run:
 
 ```powershell
-.\agy-mem-windows-x64.exe install
+.\agy-mem-windows-x64.exe install                # Default (hooks + warm MCP)
+.\agy-mem-windows-x64.exe install --no-mcp       # Hooks-only (removes any prior mcp_config.json)
+.\agy-mem-windows-x64.exe install --lazy         # Warm MCP with eager: false
 ```
 
-### Upgrading From `v1.0.0` or Migrating From `antigravity-memory-layer`
-- **Upgrading `v1.0.0` -> `v1.1.0`:** Re-run `install.ps1` or `.\agy-mem-windows-x64.exe install`. It updates the binary, `rules/AGENTS.md`, and installs the bundled `skills/agy-mem/SKILL.md` while **preserving 100% of your existing Markdown memories**.
-- **Migrating from the Node edition:** Pass `--replace-node` to cleanly remove the Node plugin (preventing duplicate `SessionStart` hooks) while preserving all existing `~/.gemini/memory/*.md` files:
+### Upgrading, Migrating & Instant Rollback
+- **Upgrading `v1.0` / `v1.1` -> `v1.2.0`:** Re-run `install.ps1` or `.\agy-mem-windows-x64.exe install`. Binary updates are **Windows lock-safe** (live `.exe` is rotated to `.exe.old` before copying), and **100% of your existing Markdown memories are preserved**.
+- **Migrating from the Node edition (`antigravity-memory-layer`):** Pass `--replace-node` (or `-ReplaceNode` in `install.ps1`). Instead of deleting the Node plugin, `agy-mem` safely backs it up to `~/.gemini/cache/agy-mem/rollback/antigravity-memory-layer/` so you can revert anytime:
 
 ```powershell
 .\agy-mem-windows-x64.exe install --replace-node
+```
+
+- **2-Second Rollback:** Restores the backed-up legacy plugin and removes `agy-mem` while leaving all Markdown memories untouched:
+
+```powershell
+& "$env:USERPROFILE\.gemini\config\plugins\agy-mem\bin\agy-mem.exe" rollback
 ```
 
 ### Build From Source (Any OS with Rust 1.80+)
@@ -61,30 +83,31 @@ Removes only the plugin folder — **all of your Markdown memories remain untouc
 
 ## Just Ask Antigravity in Plain English
 
-`agy-mem install` automatically registers a lean `rules/AGENTS.md` (~195 est. tokens) and an on-demand bundled skill (`skills/agy-mem/SKILL.md`, 0 always-on tokens). That means you can simply ask Antigravity:
+`agy-mem install` automatically registers a lean `rules/AGENTS.md` (<900 chars, ~210 est. tokens), an optional warm `memory_ops` MCP tool, and an on-demand bundled skill (`skills/agy-mem/SKILL.md`, 0 always-on tokens). Simply ask Antigravity:
 
-- *"Show me my memory token savings"* -> runs `agy-mem savings` and displays your live breakdown
-- *"Save a lesson about the port 3000 conflict"* -> runs `agy-mem lesson` (deduplicated + secret-checked)
-- *"Update my hand-off with what we're doing next"* / *"Mark memory idle"* -> runs `agy-mem handoff`
-- *"Outline my infra memory file"* / *"Read the Deploy Commands section from infra.md"* -> runs `agy-mem outline` / `agy-mem read --section`
-- *"Preview archiving old memory entries"* -> runs `agy-mem archive --all --older-than 90d --dry-run`
-- *"Search archived memory for legacy Redis"* -> runs `agy-mem search --include-archive`
-- *"Run memory doctor"* / *"Check memory health"* -> runs `agy-mem doctor` / `agy-mem check`
+- *"Show me my memory token savings and live stats"* -> runs `memory_ops(savings)` or `agy-mem stats`
+- *"Reset my live memory stats"* -> runs `agy-mem stats --reset`
+- *"Save a lesson about the port 3000 conflict"* -> runs `lesson` (deduplicated + secret-checked)
+- *"Update my hand-off with what we're doing next"* / *"Mark memory idle"* -> runs `handoff`
+- *"Outline my infra memory file"* / *"Read the Deploy Commands section from infra.md"* -> runs `outline` / `read_section`
+- *"Preview archiving old memory entries"* -> runs `archive --all --older-than 90d --dry-run`
+- *"Search archived memory for legacy Redis"* -> runs `search --include-archive`
+- *"Run memory doctor"* / *"Check memory health"* -> runs `agy-mem doctor` / `check`
 
 ---
 
-## Live Token-Savings Measurement (`agy-mem savings`)
+## Live Token-Savings & Cumulative Stats (`agy-mem stats` / `savings`)
 
-Run `agy-mem savings .` (or ask Antigravity for your token savings) to inspect real, deterministic savings on your actual memory files (read-only, `<2 ms`, zero state files):
+Run `agy-mem stats .` (or `agy-mem savings .`) to inspect both static savings on your actual Markdown files **and** live cumulative savings recorded in `~/.gemini/cache/agy-mem/stats.jsonl`:
 
 ```text
-agy-mem v1.1.0 — Live Token Savings Report
+agy-mem v1.2.0 — Live Token Savings & Stats Report
 Workspace: C:\projects\my-app  (estimator: ~4 chars/token (est. tokens))
 
 1. Startup Recall (per new session & subagent):
    Full Memory Dump (10 files):   18420 chars | ~ 4605 est. tokens
    Raw Markdown Index (v1.0):      2831 chars | ~  708 est. tokens
-   Compact Wire Format (v1.1):      890 chars | ~  223 est. tokens
+   Compact Wire Format (v1.2):      890 chars | ~  223 est. tokens
    -> Saved vs. Full Dump:       ~4382 est. tokens (95.2%)
    -> Saved vs. v1.0 Markdown:   ~485 est. tokens (68.5%)
 
@@ -93,18 +116,24 @@ Workspace: C:\projects\my-app  (estimator: ~4 chars/token (est. tokens))
    Avg. single section read:       ~112 est. tokens
    -> Saved per lookup:            ~498 est. tokens (81.6%)
 
-3. Always-Loaded Plugin Rules Overhead (per session & subagent):
+3. Always-Loaded Plugin Prompt Overhead:
    v1.0 rules/AGENTS.md:         ~390 est. tokens
-   v1.1 rules/AGENTS.md:         ~195 est. tokens (780 chars; -195 tokens / -50.0%)
+   v1.2 rules/AGENTS.md:         ~209 est. tokens (836 chars; -181 tokens / -46.4%)
+   Warm MCP tool (`memory_ops`): ~114 est. tokens (456 B schema; pass `--no-mcp` for 0 B)
    Bundled agy-mem skill:         0 always-on tokens (loads only on demand)
 
-4. Projected Cumulative Savings (assuming 2 targeted section lookups/session):
-    10 sessions:  ~  53780 est. tokens saved vs. Full Dump  |  ~ 16760 est. tokens saved vs. v1.0
-    50 sessions:  ~ 268900 est. tokens saved vs. Full Dump  |  ~ 83800 est. tokens saved vs. v1.0
-   100 sessions:  ~ 537800 est. tokens saved vs. Full Dump  |  ~167600 est. tokens saved vs. v1.0
+4. Live Cumulative Ledger (~/.gemini/cache/agy-mem/stats.jsonl):
+   Calls / ops packed:           12 calls / 34 ops -> 22 Tier-2 cloud check(s) avoided
+   Measured read savings:        ~6420 est. tokens (25680 B)  |  Spill offloaded: ~1100 tok
+   PowerShell starts avoided:    12  |  Est. time saved: 5.4 s  |  Secrets blocked: 1
+
+5. Projected Cumulative Savings (assuming 2 targeted section lookups/session):
+    10 sessions:  ~  53780 est. tokens saved vs. Full Dump  |  ~ 16620 est. tokens saved vs. v1.0
+    50 sessions:  ~ 268900 est. tokens saved vs. Full Dump  |  ~ 83100 est. tokens saved vs. v1.0
+   100 sessions:  ~ 537800 est. tokens saved vs. Full Dump  |  ~166200 est. tokens saved vs. v1.0
 ```
 
-Pass `--json` for machine-readable output.
+Pass `--json` for machine-readable output, or `--reset` to clear the live cumulative ledger.
 
 ---
 
@@ -113,11 +142,14 @@ Pass `--json` for machine-readable output.
 On Windows, the installer drops a convenient `%USERPROFILE%\.gemini\memory\agy-mem.cmd` wrapper:
 
 ```powershell
-# 1. Setup & Diagnostics
+# 1. Setup, Diagnostics & Lifecycle
+agy-mem install [--replace-node] [--no-mcp] [--lazy] [--skip-doctor]
 agy-mem init "C:\path\to\your-project"      # Bootstrap .agents/memory/ + .gitignore entry
-agy-mem savings . [--json]                  # Measure live startup + section-read token savings
+agy-mem stats . [--json] [--reset]          # Live token savings + cumulative ledger (alias: savings)
 agy-mem check . [--json]                    # Lint line budgets, INDEX/Links targets, staleness & secrets
-agy-mem doctor .                            # Live cmd /c hook test, latency, skill, config & savings check
+agy-mem doctor .                            # Live hooks, MCP smoke test, strict validation, conflicts & savings
+agy-mem rollback                            # Restore backed-up legacy plugin & remove agy-mem (keeps memories)
+agy-mem mcp                                 # Run dual-framing (Content-Length + NDJSON) MCP stdio server
 
 # 2. Fast Targeted Recall (Low-Token Reads)
 agy-mem outline infra.md . [--json]         # List section headings with Lstart-Lend line ranges & est. tokens
@@ -126,7 +158,7 @@ agy-mem search "conection poling" .         # Okapi BM25 + fuzzy typo-tolerant s
 agy-mem search "legacy redis" . --include-archive
 agy-mem context "deployment" . --max-chars 1200  # Ranked matches + bounded top section + Related: links
 
-# 3. Structured 1-Command Maintenance (Secret-Guarded)
+# 3. Structured 1-Command Maintenance (Secret-Guarded, Atomic)
 agy-mem lesson "Port 3000 conflict" "Stale dev process" "Kill old PID before restart" .
 agy-mem handoff . --status active --goal "Ship v2" --next "Run tests" --next "Deploy beta" --blockers "None"
 agy-mem handoff . --status idle
@@ -154,9 +186,12 @@ inject_active = true             # Include non-IDLE ACTIVE.md at SessionStart
 stale_topic_days = 45            # Days before topic files show stale warnings
 stale_active_days = 7            # Days before ACTIVE.md flags [STALE HAND-OFF]
 default_context_max_chars = 1200 # Default char cap for `agy-mem context` expanded match
+max_output_bytes = 8800          # Inline MCP `memory_ops` byte cap before spill-to-disk
+enable_spill = true              # Spill oversized MCP outputs to ~/.gemini/cache/agy-mem/spills/
+stats_tracking = true            # Record live cumulative usage in ~/.gemini/cache/agy-mem/stats.jsonl
 ```
 
-Unknown keys or typos never break `SessionStart` — run `agy-mem doctor` or `agy-mem check` to inspect config warnings.
+Shared `agy-fast-mem` keys (like `snapshot_max_chars`) are accepted silently with zero warnings so one `config.toml` works across both plugins. Unknown keys or typos never break `SessionStart` — run `agy-mem doctor` or `agy-mem check` to inspect warnings.
 
 ### Environment Variables
 - `GEMINI_HOME`: Override default `~/.gemini` directory.
@@ -165,25 +200,22 @@ Unknown keys or typos never break `SessionStart` — run `agy-mem doctor` or `ag
 ---
 
 ## Security & Hygiene
-- **Read-only, zero-regex `SessionStart` hook:** Hard `350 ms` stdin timeout, configurable `max_inject_chars` cap, skips `Status: IDLE` `ACTIVE.md` files, preserves static `YYYY-MM-DD` dates for KV prompt-cache stability, and flags stale hand-offs / drift inline.
-- **Single-pass `RegexSet` `PreToolUse` secret guard:** Fast-exits `{}` on normal code files and blocks GitHub PATs, OpenAI/Anthropic `sk-` keys, Google `AIza` keys, AWS keys, Slack tokens, PEM private keys, JWTs, long `Bearer` tokens, DB URLs with passwords, and hardcoded secret assignments across built-in file tools, `apply_edits`, `agy-mem lesson`, and `agy-mem handoff` — while staying UUID- and placeholder-safe.
+- **Read-only, zero-regex `SessionStart` hook:** Hard `350 ms` stdin timeout, configurable `max_inject_chars` cap, skips `Status: IDLE` `ACTIVE.md` files, preserves static `YYYY-MM-DD` dates for KV prompt-cache stability, never writes `stats.jsonl`, and flags stale hand-offs / drift inline.
+- **Single-pass `RegexSet` `PreToolUse` secret guard:** Fast-exits `{}` on normal code files and blocks GitHub PATs, OpenAI/Anthropic `sk-` keys, Google `AIza` keys, AWS keys, Slack tokens, PEM private keys, JWTs, long `Bearer` tokens, DB URLs with passwords, and hardcoded secret assignments across built-in file tools, `apply_edits`, `agy-mem lesson`, `agy-mem handoff`, and `memory_ops` — while staying UUID- and placeholder-safe.
+- **Race-free atomic writes:** All writes use nanosecond-suffixed temp files before atomic rename so concurrent subagents never collide.
 - **Fenced code-block safe:** `# comments` inside ```` ``` ```` or `~~~` code blocks never break section outlines or search indexing.
 
 ---
 
-## Pairing With `agy-fast` (Optional)
+## Pairing With `agy-fast` or Upgrading to `agy-fast-mem`
 
-`agy-mem` works 100% standalone, and pairs cleanly with **`agy-fast`** when both plugins are installed in Antigravity:
-
-- **Complementary responsibilities (zero overlap):** `agy-mem` handles **persistent cross-session memory** (decisions, deploy runbooks, gotchas, active hand-offs), while `agy-fast` accelerates **live codebase search, symbol outlines, and batched edits**.
-- **Clean `SessionStart` merging:** Antigravity merges both plugins' `SessionStart` hooks automatically — giving you a live workspace/git snapshot from `agy-fast` alongside your compact Global + Project Memory Index from `agy-mem` on turn 1.
-- **Native `apply_edits` secret protection:** `agy-mem`'s `PreToolUse` secret-leak guard explicitly inspects `agy-fast`'s batched `apply_edits` payloads (both array and JSON-string `edits` modes, plus relative paths resolved against `cwd`).
-- **Shared latency hygiene:** Both plugins lean on Antigravity's ~7 ms local `read_file` fast path — keeping startup context compact and avoiding heavy MCP round-trips.
+- **Standalone `agy-mem` + upstream `agy-fast`:** Both plugins pair cleanly — Antigravity merges their `SessionStart` hooks automatically, and `agy-mem`'s `PreToolUse` secret guard inspects `apply_edits` payloads natively.
+- **Unified All-in-One Rust (`VRVirtuosos/agy-fast-mem`):** If you want in-process Rust `ripgrep` code search, 18-language symbol outlining (including Second Life LSL/SLua, JS/TS, Rust, Python, SQL, HTML/CSS), atomic multi-file edits, concurrent checks, **and** all of `agy-mem` in a single Rust binary, install [**`agy-fast-mem`**](https://github.com/VRVirtuosos/agy-fast-mem) instead (avoid keeping both `agy-mem` and `agy-fast-mem` active at the same time — `agy-mem doctor` checks for active manifests and warns automatically).
 
 ---
 
 ## Using `agy-mem` With Other Hook-Compatible AI Hosts
-Because `agy-mem` speaks clean JSON over stdin/stdout, you can wire it into any editor or agent harness that supports command hooks:
+Because `agy-mem` speaks clean JSON over stdin/stdout (and standard MCP over stdio via `agy-mem mcp`), you can wire it into any editor or agent harness that supports command hooks or MCP:
 
 ```json
 {

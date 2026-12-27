@@ -1,6 +1,6 @@
 [package]
 name = "agy-mem"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Fast, single-binary local Markdown AI memory engine for Google Antigravity (SessionStart recall, PreToolUse secret guard, BM25 + fuzzy search)"
 license = "MIT"

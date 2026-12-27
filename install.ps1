@@ -3,10 +3,16 @@
   1-line Windows installer for agy-mem (downloads latest GitHub Release binary, verifies SHA-256, runs `agy-mem.exe install`).
 .EXAMPLE
   irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1 | iex
+.EXAMPLE
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1))) -NoMcp
+.EXAMPLE
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1))) -ReplaceNode -Lazy
 #>
 param(
   [string]$Version = 'latest',
-  [switch]$ReplaceNode
+  [switch]$ReplaceNode,
+  [switch]$NoMcp,
+  [switch]$Lazy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,6 +48,8 @@ try {
 
   $installArgs = @('install')
   if ($ReplaceNode) { $installArgs += '--replace-node' }
+  if ($NoMcp) { $installArgs += '--no-mcp' }
+  if ($Lazy) { $installArgs += '--lazy' }
   & $exePath @installArgs
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
