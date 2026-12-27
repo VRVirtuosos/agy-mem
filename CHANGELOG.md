@@ -4,6 +4,19 @@ All notable updates to **`agy-mem`** are documented in this file using clear, pl
 
 ---
 
+## v1.3.0 — POSIX `install.sh`, Pure-Rust SHA-256 Self-Updater, Non-Destructive `reindex` & Standalone `scan-secrets`
+
+**Summary:** Backports the applicable distribution, security, and memory-maintenance upgrades from `agy-fast-mem v1.1.0` while keeping **`agy-mem`** ultra-lightweight (~1.3 MB, zero extra crates).
+
+### What's New
+- **POSIX 1-Line Installer (`install.sh` + `.gitattributes` LF enforcement):** SHA-256 verified `curl` / `wget` installer for macOS (`arm64`) and Linux (`x86_64`) supporting `--no-mcp`, `--lazy`, `--replace-node`, macOS quarantine cleanup, and clean source-build fallback on other architectures.
+- **Built-In Pure-Rust SHA-256 Self-Updater (`agy-mem update [--check] [--force]`):** Zero-dependency FIPS 180-4 SHA-256 (`src/sha256.rs`) checksum verification, strict semver tag & downgrade protection, live `--version` smoke test, Windows lock-safe binary rotation, and automatic preservation of existing `--no-mcp` / `--lazy` preferences.
+- **Non-Destructive Memory `reindex` (`memory_ops(action:"reindex")` / `agy-mem reindex [ws] [--apply]`):** Refreshes stale `Last Updated` dates in `INDEX.md`, appends rows for orphaned `.md` topic files (never overwriting existing `Keywords`/`Covers`), and flags dead links — defaulting safely to dry-run preview.
+- **Standalone Secret Scanner (`agy-mem scan-secrets [path] [--staged] [--exclude-tests] [--json]`):** Exposes our compiled single-pass `RegexSet` secret detector over any workspace folder or staged git diff (`--staged`), exiting `0` clean / `1` on findings for Git pre-commit or CI checks.
+- **Node 24 Native GitHub Actions (`.github/workflows/`):** Upgraded CI and Release workflows to `actions/checkout@v7`, `actions/upload-artifact@v7`, and `actions/download-artifact@v8` with `fail-fast: false`.
+
+---
+
 ## v1.2.1 — Self-Documenting `memory_ops` Schema, Ergonomic Field Aliases & MCP Parse-Error Resilience
 
 **Summary:** A focused polish and resilience update matching `agy-fast-mem v1.0.3` for the optional warm `memory_ops` MCP server.

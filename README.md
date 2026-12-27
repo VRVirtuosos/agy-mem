@@ -8,6 +8,9 @@ Fast, zero-runtime-dependency persistent memory using plain Markdown files (`~/.
 
 Optional high-speed Rust companion to [`antigravity-memory-layer`](https://github.com/VRVirtuosos/antigravity-memory-layer) (100% identical Markdown store format — switch either direction anytime). See [CHANGELOG.md](CHANGELOG.md) for detailed release notes.
 
+> [!IMPORTANT]
+> **Platform Testing Note (Linux & macOS Feedback Welcome!):** **Windows x64 has been thoroughly tested live inside Google Antigravity**, and Linux (`x86_64`) and macOS (`arm64`) binaries are compiled and tested automatically via GitHub Actions — **however, the Linux and macOS builds have NOT yet been hands-on tested on live Linux/macOS Antigravity workstations.** If you run `agy-mem` on Linux or macOS, **please let us know whether everything works as expected or report any issues/bugs via [GitHub Issues](https://github.com/VRVirtuosos/agy-mem/issues)!**
+
 ---
 
 ## Why `agy-mem`?
@@ -26,10 +29,11 @@ Optional high-speed Rust companion to [`antigravity-memory-layer`](https://githu
 
 ---
 
-## Quick Install (Windows — No Git, No Node, No Rust Needed)
+## Quick Install (No Git, No Node, No Rust Needed)
 
+### Windows (1-Line PowerShell — SHA-256 Verified)
 ```powershell
-# Default: Hooks + warm `memory_ops` MCP tool (~114 est. tokens schema, zero PowerShell)
+# Default: Hooks + warm `memory_ops` MCP tool (~140 est. tokens schema, zero PowerShell)
 irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1 | iex
 ```
 
@@ -41,6 +45,20 @@ Prefer **hooks-only mode (`0 B` MCP schema)** or **lazy MCP loading**?
 
 # Lazy MCP mode (`memory_ops` registered with eager: false)
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.ps1))) -Lazy
+```
+
+### macOS & Linux (1-Line POSIX `sh` — SHA-256 Verified)
+```sh
+curl -fsSL https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.sh | sh
+# Hooks-only (0 B MCP schema) or migrating from Node edition:
+curl -fsSL https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.sh | sh -s -- --no-mcp
+curl -fsSL https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.sh | sh -s -- --replace-node
+```
+
+### Self-Update Anytime
+```powershell
+agy-mem update --check   # Check for a newer GitHub Release without modifying files
+agy-mem update           # Pure-Rust SHA-256 verified update (preserves --no-mcp / --lazy)
 ```
 
 Or download the binary for your OS from [**GitHub Releases**](https://github.com/VRVirtuosos/agy-mem/releases/latest) and run:

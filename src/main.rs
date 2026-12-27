@@ -7,6 +7,7 @@ mod paths;
 mod savings;
 mod search;
 mod secrets;
+mod sha256;
 mod stats;
 mod templates;
 mod write;
@@ -24,8 +25,11 @@ fn print_usage() {
         "agy-mem v{} — Fast single-binary local Markdown AI memory engine\n\n\
          Usage:\n  \
            agy-mem install   [--replace-node] [--no-mcp] [--lazy] [--skip-doctor]\n  \
+           agy-mem update    [--check] [--force]\n  \
            agy-mem uninstall\n  \
            agy-mem rollback\n  \
+           agy-mem reindex   [workspace] [--apply]\n  \
+           agy-mem scan-secrets [path] [--staged] [--exclude-tests] [--json]\n  \
            agy-mem mcp       (persistent stdio MCP server exposing warm `memory_ops`)\n  \
            agy-mem init      [workspace]\n  \
            agy-mem stats     [workspace] [--json] [--reset]\n  \
@@ -57,6 +61,11 @@ struct ParsedArgs {
     include_archive: bool,
     dry_run: bool,
     all: bool,
+    check_only: bool,
+    force: bool,
+    apply: bool,
+    staged: bool,
+    exclude_tests: bool,
     scope: String,
     limit: usize,
     max_chars: Option<usize>,
@@ -80,6 +89,11 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
         include_archive: false,
         dry_run: false,
         all: false,
+        check_only: false,
+        force: false,
+        apply: false,
+        staged: false,
+        exclude_tests: false,
         scope: "all".into(),
         limit: default_limit,
         max_chars: None,
@@ -102,6 +116,11 @@ fn parse_flags(args: &[String], default_limit: usize) -> ParsedArgs {
             "--include-archive" => out.include_archive = true,
             "--dry-run" => out.dry_run = true,
             "--all" => out.all = true,
+            "--check" => out.check_only = true,
+            "--force" => out.force = true,
+            "--apply" => out.apply = true,
+            "--staged" => out.staged = true,
+            "--exclude-tests" => out.exclude_tests = true,
             "--scope" => {
                 if let Some(val) = args.get(i + 1) {
                     out.scope = val.to_lowercase();
@@ -211,6 +230,43 @@ fn main() {
             if let Err(e) = install::cmd_rollback() {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
+            }
+        }
+        "update" => {
+            let f = parse_flags(&args[1..], 8);
+            match install::cmd_update(f.check_only, f.force) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "reindex" => {
+            let f = parse_flags(&args[1..], 8);
+            let ws = resolve_ws(f.pos.first());
+            match write::cmd_reindex(&ws, !f.apply) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "scan-secrets" => {
+            let f = parse_flags(&args[1..], 8);
+            let target = resolve_ws(f.pos.first());
+            match secrets::cmd_scan_secrets(&target, f.staged, f.exclude_tests, f.json) {
+                Ok((clean, msg)) => {
+                    println!("{msg}");
+                    if !clean {
+                        process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
             }
         }
         "init" => {

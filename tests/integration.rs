@@ -761,3 +761,45 @@ fn mcp_dual_framing_memory_ops_stats_ledger_and_shared_config() {
         "doctor should warn about active agy-fast-mem dual-hook conflict: {d_out2}"
     );
 }
+
+#[test]
+fn v1_3_reindex_and_scan_secrets_workflow() {
+    let sb = Sandbox::new("v13");
+    let _ = run_bin(&sb, &["install", "--skip-doctor"], None);
+    let ws = sb.project_dir.to_str().unwrap();
+    let _ = run_bin(&sb, &["init", ws], None);
+
+    // 1. Reindex dry-run detects orphan topic & dead INDEX.md link; --apply appends orphan safely
+    let mem_dir = sb.project_dir.join(".agents").join("memory");
+    fs::write(
+        mem_dir.join("new-topic.md"),
+        "# New Topic Guide\n\n_Last updated: 2026-12-27_\n\n## Details\nFast.\n",
+    )
+    .unwrap();
+    let idx_p = mem_dir.join("INDEX.md");
+    let mut idx = fs::read_to_string(&idx_p).unwrap();
+    idx.push_str("| [missing-topic.md](missing-topic.md) | old | Gone | 2025-01-01 |\n");
+    fs::write(&idx_p, idx).unwrap();
+
+    let (dc, d_out, d_err) = run_bin(&sb, &["reindex", ws], None);
+    assert_eq!(dc, 0, "stderr={d_err}\nout={d_out}");
+    assert!(d_out.contains("[DRY RUN]"), "out={d_out}");
+    assert!(d_out.contains("new-topic.md"), "out={d_out}");
+    assert!(d_out.contains("[DEAD] missing-topic.md"), "out={d_out}");
+
+    let (ac, a_out, a_err) = run_bin(&sb, &["reindex", ws, "--apply"], None);
+    assert_eq!(ac, 0, "stderr={a_err}\nout={a_out}");
+    assert!(fs::read_to_string(&idx_p).unwrap().contains("[new-topic.md](new-topic.md)"));
+
+    // 2. scan-secrets exits 0 on clean repo, 1 on synthetic secret
+    let (sc0, s0_out, _) = run_bin(&sb, &["scan-secrets", ws], None);
+    assert_eq!(sc0, 0, "out={s0_out}");
+    assert!(s0_out.contains("CLEAN"), "out={s0_out}");
+
+    fs::create_dir_all(sb.project_dir.join("src")).unwrap();
+    let fake_pat = format!("{}_{}", "ghp", "b".repeat(36));
+    fs::write(sb.project_dir.join("src").join("leak.txt"), format!("pat={fake_pat}\n")).unwrap();
+    let (sc1, s1_out, _) = run_bin(&sb, &["scan-secrets", ws, "--json"], None);
+    assert_eq!(sc1, 1, "out={s1_out}");
+    assert!(s1_out.contains("src/leak.txt"), "out={s1_out}");
+}

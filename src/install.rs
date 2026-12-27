@@ -301,6 +301,276 @@ pub fn cmd_install(
     Ok(())
 }
 
+/// Detects existing `(no_mcp, lazy)` preferences from the installed plugin directory
+/// so `agy-mem update` preserves `--no-mcp` and `--lazy` instead of resetting them.
+fn detect_existing_mcp_prefs(plugin_dir: &Path) -> (bool, bool) {
+    let cfg_path = plugin_dir.join("mcp_config.json");
+    if !cfg_path.is_file() {
+        // If plugin.json exists without mcp_config.json, user chose `--no-mcp`
+        return (plugin_dir.join("plugin.json").is_file(), false);
+    }
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return (false, false);
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return (false, false);
+    };
+    let lazy = v
+        .pointer("/mcpServers/mem/tools/memory_ops/eager")
+        .and_then(|b| b.as_bool())
+        == Some(false);
+    (false, lazy)
+}
+
+fn platform_release_asset() -> Result<&'static str, String> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("windows", "x86_64") => Ok("agy-mem-windows-x64.exe"),
+        ("macos", "aarch64") => Ok("agy-mem-macos-arm64"),
+        ("linux", "x86_64") => Ok("agy-mem-linux-x64"),
+        (os, arch) => Err(format!(
+            "No prebuilt release asset for {os}/{arch}. Build from source instead:\n  git clone https://github.com/VRVirtuosos/agy-mem.git && cd agy-mem && cargo build --release"
+        )),
+    }
+}
+
+fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let clean = tag.trim().strip_prefix('v').unwrap_or(tag.trim());
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn is_valid_release_tag(tag: &str) -> bool {
+    tag.starts_with('v') && parse_semver(tag).is_some()
+}
+
+fn fetch_text_http(url: &str) -> Result<String, String> {
+    let curl = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            "-H",
+            "User-Agent: agy-mem-updater",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    if let Ok(o) = curl {
+        if o.status.success() {
+            return Ok(String::from_utf8_lossy(&o.stdout).to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let ps_cmd = format!(
+            "$ProgressPreference='SilentlyContinue'; (Invoke-WebRequest -Uri '{}' -UseBasicParsing -Headers @{{'User-Agent'='agy-mem-updater'}}).Content",
+            url.replace('\'', "''")
+        );
+        let ps = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("Failed fetching {url}: {e}"))?;
+        if ps.status.success() {
+            Ok(String::from_utf8_lossy(&ps.stdout).to_string())
+        } else {
+            Err(format!(
+                "HTTP fetch failed for {url}: {}",
+                String::from_utf8_lossy(&ps.stderr).trim()
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("Failed fetching {url} via curl"))
+    }
+}
+
+fn download_file_http(url: &str, dest: &Path) -> Result<(), String> {
+    let curl = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "120",
+            "-H",
+            "User-Agent: agy-mem-updater",
+            "-o",
+        ])
+        .arg(dest)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    if let Ok(o) = curl {
+        if o.status.success() && dest.is_file() {
+            return Ok(());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let ps_cmd = format!(
+            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing -Headers @{{'User-Agent'='agy-mem-updater'}}",
+            url.replace('\'', "''"),
+            dest.display().to_string().replace('\'', "''")
+        );
+        let ps = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("Failed downloading {url}: {e}"))?;
+        if ps.status.success() && dest.is_file() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Download failed for {url}: {}",
+                String::from_utf8_lossy(&ps.stderr).trim()
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("Failed downloading {url} via curl"))
+    }
+}
+
+/// Checks for or installs the latest `agy-mem` GitHub Release using pure-Rust SHA-256 verification,
+/// a live `--version` smoke test, Windows lock-safe rotation, and preserved `--no-mcp`/`--lazy` prefs.
+pub fn cmd_update(check_only: bool, force: bool) -> Result<String, String> {
+    let asset = platform_release_asset()?;
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let cur_sem = parse_semver(cur_ver).unwrap_or((0, 0, 0));
+
+    let api_body = fetch_text_http("https://api.github.com/repos/VRVirtuosos/agy-mem/releases/latest")?;
+    let rel_json: Value =
+        serde_json::from_str(&api_body).map_err(|e| format!("Invalid GitHub API JSON: {e}"))?;
+    let latest_tag = rel_json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "GitHub release JSON missing `tag_name`".to_string())?
+        .trim()
+        .to_string();
+    if !is_valid_release_tag(&latest_tag) {
+        return Err(format!("Refusing unexpected release tag `{latest_tag}`"));
+    }
+    let latest_sem = parse_semver(&latest_tag).unwrap();
+
+    if latest_sem < cur_sem && !force {
+        return Err(format!(
+            "Refusing downgrade: installed v{cur_ver} > latest release {latest_tag} (pass `--force` to override)"
+        ));
+    }
+    if latest_sem == cur_sem && !force {
+        return Ok(format!(
+            "agy-mem is already up to date (v{cur_ver} == {latest_tag})."
+        ));
+    }
+    if check_only {
+        return Ok(format!(
+            "Update available: v{cur_ver} -> {latest_tag} ({asset}). Run `agy-mem update` to install."
+        ));
+    }
+
+    let tmp_dir = env::temp_dir().join(format!(
+        "agy-mem-update-{}",
+        crate::paths::unix_now_secs()
+    ));
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Failed creating temp dir {}: {e}", tmp_dir.display()))?;
+
+    let result = (|| -> Result<String, String> {
+        let base_url = format!(
+            "https://github.com/VRVirtuosos/agy-mem/releases/download/{latest_tag}"
+        );
+        let tmp_bin = tmp_dir.join(bin_filename());
+        let tmp_sums = tmp_dir.join("SHA256SUMS.txt");
+
+        download_file_http(&format!("{base_url}/{asset}"), &tmp_bin)?;
+        download_file_http(&format!("{base_url}/SHA256SUMS.txt"), &tmp_sums)?;
+
+        let sums_txt = fs::read_to_string(&tmp_sums)
+            .map_err(|e| format!("Failed reading SHA256SUMS.txt: {e}"))?;
+        let expected_hash = sums_txt
+            .lines()
+            .find(|l| l.contains(asset))
+            .and_then(|l| l.split_whitespace().next())
+            .map(|h| h.to_lowercase())
+            .ok_or_else(|| format!("Checksum for `{asset}` not found in SHA256SUMS.txt"))?;
+        let actual_hash = crate::sha256::sha256_file(&tmp_bin)?;
+        if actual_hash != expected_hash {
+            return Err(format!(
+                "SHA-256 mismatch for {asset}! Expected {expected_hash}, got {actual_hash}"
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755));
+        }
+
+        let smoke = Command::new(&tmp_bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("Smoke test failed on downloaded binary: {e}"))?;
+        if !smoke.status.success() {
+            return Err(format!(
+                "Downloaded binary failed `--version` smoke test (exit {:?})",
+                smoke.status.code()
+            ));
+        }
+
+        let plugin_dir = plugin_install_dir();
+        let (no_mcp, lazy) = detect_existing_mcp_prefs(&plugin_dir);
+        let mut args: Vec<String> = vec!["install".into(), "--skip-doctor".into()];
+        if no_mcp {
+            args.push("--no-mcp".into());
+        }
+        if lazy {
+            args.push("--lazy".into());
+        }
+
+        let inst = Command::new(&tmp_bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("Failed running downloaded installer: {e}"))?;
+        if !inst.status.success() {
+            return Err(format!(
+                "Installer failed: {}",
+                String::from_utf8_lossy(&inst.stderr).trim()
+            ));
+        }
+        Ok(format!(
+            "Updated agy-mem: v{cur_ver} -> {latest_tag} (SHA-256 verified: {actual_hash}, MCP prefs preserved).\nReload Antigravity (or start a new chat) to activate {latest_tag}."
+        ))
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    result
+}
+
 pub fn cmd_uninstall() -> Result<(), String> {
     let plugin_dir = plugin_install_dir();
     if plugin_dir.exists() {
@@ -671,7 +941,7 @@ pub fn cmd_doctor(workspace: &Path) -> bool {
                 "name": "write_file",
                 "args": {
                     "Path": workspace.join(".agents").join("memory").join("doctor-test.md").to_string_lossy(),
-                    "Content": "leak: ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
+                    "Content": format!("leak: {}_{}", "ghp", "1234567890abcdefghijklmnopqrstuvwxyz1234")
                 }
             }
         })

@@ -19,7 +19,7 @@ pub const LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 pub const PLUGIN_JSON: &str = r#"{
   "name": "agy-mem",
   "displayName": "agy-mem",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "Fast, single-binary Rust local Markdown AI memory engine for Antigravity: compact ~3ms SessionStart recall, RegexSet secret guard, optional warm memory_ops MCP tool, BM25 + fuzzy search, live stats ledger, and instant rollback.",
   "logo": "assets/logo.svg",
   "license": "MIT",
@@ -144,10 +144,10 @@ pub const SKILL_AGY_MEM_MD: &str = r#"---
 name: agy-mem
 description: Operate the installed agy-mem Rust local Markdown AI memory engine. Use whenever the user asks for memory token savings or live stats, recording a lesson/gotcha, updating or clearing ACTIVE.md hand-offs, outlining or reading a specific memory section, searching active or archived memories, archiving old dated entries, linting or troubleshooting memory health (check/doctor), rolling back legacy plugins, initializing project memory, or configuring ~/.gemini/memory/config.toml.
 metadata:
-  version: "1.2.1"
+  version: "1.3.0"
 ---
 
-# agy-mem Operator Skill (v1.2.1)
+# agy-mem Operator Skill (v1.3.0)
 
 Use this skill whenever the user asks to inspect, query, measure, update, archive, roll back, or configure local AI memory via **`agy-mem`**.
 
@@ -171,6 +171,9 @@ Use this skill whenever the user asks to inspect, query, measure, update, archiv
 | "Save / record a lesson about ..." | MCP `ops:[{action:"lesson", symptom:"...", cause:"...", fix:"..."}]` or `agy-mem lesson "..." "..." "..." "<ws>"` |
 | "Update hand-off / mark memory idle" | MCP `ops:[{action:"handoff", status:"active|idle", goal:"...", next:[...], blockers:"..."}]` |
 | "Preview archiving old memory entries" | MCP `ops:[{action:"archive", all:true, olderThan:"90d", dryRun:true}]` |
+| "Sync / reindex INDEX.md with topic files" | MCP `ops:[{action:"reindex", dryRun:true}]` or `agy-mem reindex "<ws>" [--apply]` |
+| "Scan workspace or staged git diff for secrets" | `agy-mem scan-secrets "<ws>" [--staged] [--exclude-tests]` |
+| "Check for or install agy-mem updates" | `agy-mem update [--check]` |
 | "Check memory health / lint" | MCP `ops:[{action:"check"}]` or `agy-mem check "<ws>"` |
 | "Run full diagnostics / verify hooks & MCP" | `agy-mem doctor "<ws>"` |
 | "Switch to hooks-only or lazy MCP" | `agy-mem install --no-mcp` or `agy-mem install --lazy` |

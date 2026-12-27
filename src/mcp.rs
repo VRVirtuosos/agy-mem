@@ -7,7 +7,7 @@ use crate::paths::{
 use crate::savings::{compute_savings, format_savings_report};
 use crate::search::{outline_file, read_section, run_search};
 use crate::stats::{record_event, reset_stats, StatEvent};
-use crate::write::{cmd_archive, cmd_handoff, cmd_lesson};
+use crate::write::{cmd_archive, cmd_handoff, cmd_lesson, cmd_reindex};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,7 +23,7 @@ pub fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "memory_ops",
-            "description": "Batch 1-10 warm memory actions (zero PowerShell). ops:[{action,file?,section?,query?,symptom?,cause?,fix?,status?,goal?,next?,blockers?,olderThan?,dryRun?,all?,reset?}]. Actions: savings|stats, outline, read_section, context, search, lesson, handoff, archive, check, init. Keep single small reads on built-in read_file.",
+            "description": "Batch 1-10 warm memory actions (zero PowerShell). ops:[{action,file?,section?,query?,symptom?,cause?,fix?,status?,goal?,next?,blockers?,olderThan?,dryRun?,all?,reset?}]. Actions: savings|stats, outline, read_section, context, search, lesson, handoff, archive, reindex, check, init. Keep single small reads on built-in read_file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -291,6 +291,16 @@ pub fn run_memory_ops(
                 let all_flag = op.all.unwrap_or(op.file.is_none());
                 let dry = op.dry_run.unwrap_or(false);
                 match cmd_archive(op.file.as_deref(), all_flag, cwd, days, dry) {
+                    Ok(msg) => full_out.push_str(&format!("{msg}\n")),
+                    Err(e) => {
+                        all_ok = false;
+                        full_out.push_str(&format!("ERROR: {e}\n"));
+                    }
+                }
+            }
+            "reindex" => {
+                let dry = op.dry_run.unwrap_or(true);
+                match cmd_reindex(cwd, dry) {
                     Ok(msg) => full_out.push_str(&format!("{msg}\n")),
                     Err(e) => {
                         all_ok = false;

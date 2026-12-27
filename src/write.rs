@@ -341,3 +341,173 @@ pub fn cmd_archive(
     }
     Ok(out_lines.join("\n"))
 }
+
+fn extract_topic_updated_date(content: &str) -> Option<&str> {
+    for line in content.lines().take(25) {
+        let low = line.to_lowercase();
+        if let Some(pos) = low.find("last updated:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "last updated:".len()..]) {
+                return Some(dt);
+            }
+        }
+        if let Some(pos) = low.find("verified:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "verified:".len()..]) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
+fn derive_topic_meta(file_name: &str, content: &str) -> (String, String, String) {
+    let mut title = String::new();
+    let mut headings: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(h1) = t.strip_prefix("# ") {
+            if title.is_empty() {
+                title = h1.trim().chars().take(65).collect();
+            }
+        } else if let Some(h2) = t.strip_prefix("## ") {
+            let clean: String = h2
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
+                .collect();
+            for tok in clean.split_whitespace().take(2) {
+                if tok.len() >= 3 && !headings.contains(&tok.to_string()) && headings.len() < 5 {
+                    headings.push(tok.to_string());
+                }
+            }
+        }
+    }
+    if title.is_empty() {
+        title = file_name.trim_end_matches(".md").replace(['-', '_'], " ");
+    }
+    if headings.is_empty() {
+        for tok in file_name.trim_end_matches(".md").split(['-', '_']) {
+            if tok.len() >= 2 && headings.len() < 4 {
+                headings.push(tok.to_lowercase());
+            }
+        }
+    }
+    let dt = extract_topic_updated_date(content)
+        .map(String::from)
+        .unwrap_or_else(today_iso);
+    (headings.join(", "), title, dt)
+}
+
+/// Non-destructively syncs `.agents/memory/INDEX.md` against topic files on disk:
+/// - Never overwrites existing `Keywords` or `Covers` cells.
+/// - Refreshes trailing `YYYY-MM-DD` date cells when a topic file has a newer `_Last updated:_`.
+/// - Appends rows for unindexed `.md` topic files.
+/// - Flags dead `INDEX.md` links pointing to missing `.md` files (without deleting them).
+pub fn cmd_reindex(workspace: &Path, dry_run: bool) -> Result<String, String> {
+    use std::collections::{HashMap, HashSet};
+
+    let mem_dir = require_project_mem_dir(workspace)?;
+    let idx_path = mem_dir.join("INDEX.md");
+    let raw_idx = read_clean(&idx_path)
+        .ok_or_else(|| format!("INDEX.md not found in {}", mem_dir.display()))?;
+
+    let mut topic_files: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&mem_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let nm = ent.file_name().to_string_lossy().to_string();
+            if nm.ends_with(".md")
+                && !nm.eq_ignore_ascii_case("INDEX.md")
+                && !nm.eq_ignore_ascii_case("ACTIVE.md")
+            {
+                topic_files.push(nm);
+            }
+        }
+    }
+    topic_files.sort();
+
+    let mut topic_dates: HashMap<String, String> = HashMap::new();
+    for tf in &topic_files {
+        if let Some(txt) = read_clean(&mem_dir.join(tf)) {
+            if let Some(dt) = extract_topic_updated_date(&txt) {
+                topic_dates.insert(tf.to_lowercase(), dt.to_string());
+            }
+        }
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut dates_refreshed: Vec<String> = Vec::new();
+    let mut dead_links: Vec<String> = Vec::new();
+    let mut indexed_lower: HashSet<String> = HashSet::new();
+
+    for line in raw_idx.lines() {
+        let mut updated_line = line.to_string();
+        if let (Some(lp), Some(rp)) = (line.find("]("), line.find(".md)")) {
+            if rp > lp + 2 {
+                let target = line[lp + 2..rp + 3].trim();
+                let target_low = target.to_lowercase();
+                if !target.contains('/') && !target.contains('\\') {
+                    indexed_lower.insert(target_low.clone());
+                    if !mem_dir.join(target).is_file() {
+                        dead_links.push(target.to_string());
+                    } else if let Some(file_dt) = topic_dates.get(&target_low) {
+                        if let Some(row_dt) = extract_iso_date(line) {
+                            if file_dt.as_str() > row_dt {
+                                updated_line = line.replacen(row_dt, file_dt, 1);
+                                dates_refreshed.push(format!("{target}: {row_dt} -> {file_dt}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out_lines.push(updated_line);
+    }
+
+    let mut added_rows: Vec<String> = Vec::new();
+    for tf in &topic_files {
+        if !indexed_lower.contains(&tf.to_lowercase()) {
+            let content = read_clean(&mem_dir.join(tf)).unwrap_or_default();
+            let (kw, covers, dt) = derive_topic_meta(tf, &content);
+            let row = format!("| [{tf}]({tf}) | {kw} | {covers} | {dt} |");
+            out_lines.push(row);
+            added_rows.push(format!("{tf} (updated {dt})"));
+        }
+    }
+
+    let changed = !dates_refreshed.is_empty() || !added_rows.is_empty();
+    if changed && !dry_run {
+        let mut final_body = out_lines.join("\n");
+        if !final_body.ends_with('\n') {
+            final_body.push('\n');
+        }
+        atomic_write_str(&idx_path, &final_body)?;
+    }
+
+    let prefix = if dry_run { "[DRY RUN] " } else { "" };
+    let mut msg = format!(
+        "{prefix}Memory Reindex ({}): {} date(s) refreshed, {} orphan(s) added, {} dead link(s) flagged",
+        mem_dir.display(),
+        dates_refreshed.len(),
+        added_rows.len(),
+        dead_links.len()
+    );
+    for d in &dates_refreshed {
+        msg.push_str(&format!("\n  [DATE] {d}"));
+    }
+    for a in &added_rows {
+        msg.push_str(&format!("\n  [ADD]  {a}"));
+    }
+    for dl in &dead_links {
+        msg.push_str(&format!(
+            "\n  [DEAD] {dl} (listed in INDEX.md but file missing on disk)"
+        ));
+    }
+    if dry_run && changed {
+        msg.push_str("\nRun with `dryRun: false` (or CLI `--apply`) to write INDEX.md.");
+    }
+    Ok(msg)
+}
