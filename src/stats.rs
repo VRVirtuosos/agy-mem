@@ -71,11 +71,10 @@ impl CumulativeStats {
     }
 }
 
-/// Appends one compact NDJSON delta to `~/.gemini/cache/agy-mem/stats.jsonl`.
+/// Appends one compact NDJSON delta to `~/.gemini/cache/agy-mem/stats.jsonl` when `enabled` is true.
 /// Never called from `SessionStart` (which remains 100% read-only).
-pub fn record_event(ev: &StatEvent) {
-    let cfg = Config::load();
-    if !cfg.stats_tracking {
+pub fn record_event_if(enabled: bool, ev: &StatEvent) {
+    if !enabled {
         return;
     }
     let dir = cache_dir();
@@ -91,6 +90,24 @@ pub fn record_event(ev: &StatEvent) {
     }
 }
 
+/// Convenience wrapper for callers that haven't already loaded `Config`.
+pub fn record_event(ev: &StatEvent) {
+    let cfg = Config::load();
+    record_event_if(cfg.stats_tracking, ev);
+}
+
+fn apply_log_lines(agg: &mut CumulativeStats, raw_log: &str) {
+    for line in raw_log.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<StatEvent>(t) {
+            agg.apply(&ev);
+        }
+    }
+}
+
 pub fn load_cumulative_stats() -> CumulativeStats {
     let base_path = stats_base_path();
     let log_path = stats_log_path();
@@ -99,28 +116,34 @@ pub fn load_cumulative_stats() -> CumulativeStats {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
-    if let Some(raw_log) = read_clean(&log_path) {
-        for line in raw_log.lines() {
-            let t = line.trim();
-            if t.is_empty() {
-                continue;
+    // Lock-free atomic compaction: rotate active log to a unique `.compact.<pid>.<ts>` file
+    // before merging so concurrent writers appending to `stats.jsonl` never lose events!
+    let should_compact = fs::metadata(&log_path)
+        .map(|m| m.len() > COMPACT_LOG_THRESHOLD_BYTES)
+        .unwrap_or(false);
+    if should_compact {
+        let compact_path = cache_dir().join(format!(
+            "stats.compact.{}.{}.jsonl",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        if fs::rename(&log_path, &compact_path).is_ok() {
+            if let Some(raw_compact) = read_clean(&compact_path) {
+                apply_log_lines(&mut agg, &raw_compact);
             }
-            if let Ok(ev) = serde_json::from_str::<StatEvent>(t) {
-                agg.apply(&ev);
-            }
-        }
-    }
-    agg.finalize_derived();
-
-    if let Ok(meta) = fs::metadata(&log_path) {
-        if meta.len() > COMPACT_LOG_THRESHOLD_BYTES {
+            agg.finalize_derived();
             if let Ok(json_base) = serde_json::to_string_pretty(&agg) {
                 if atomic_write_str(&base_path, &json_base).is_ok() {
-                    let _ = fs::write(&log_path, "");
+                    let _ = fs::remove_file(&compact_path);
                 }
             }
         }
     }
+
+    if let Some(raw_log) = read_clean(&log_path) {
+        apply_log_lines(&mut agg, &raw_log);
+    }
+    agg.finalize_derived();
     agg
 }
 

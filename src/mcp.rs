@@ -6,7 +6,7 @@ use crate::paths::{
 };
 use crate::savings::{compute_savings, format_savings_report};
 use crate::search::{outline_file, read_section, run_search};
-use crate::stats::{record_event, reset_stats, StatEvent};
+use crate::stats::{record_event_if, reset_stats, StatEvent};
 use crate::write::{cmd_archive, cmd_handoff, cmd_lesson, cmd_reindex};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 const SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const DEFAULT_VERSION: &str = "2025-03-26";
+const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024;
 
 /// Returns razor-tight single-tool MCP JSON schema (`<= 1,000 B`, ~165-190 est. tokens).
 pub fn mcp_tool_definitions() -> Value {
@@ -351,16 +353,19 @@ pub fn run_memory_ops(
     } else {
         0
     };
-    record_event(&StatEvent {
-        ts: unix_now_secs(),
-        tool: "memory_ops".into(),
-        calls: 1,
-        logical_ops: capped.len() as u64,
-        saved_bytes: saved_bytes as u64,
-        spilled_bytes: spilled_bytes as u64,
-        ps_spawns_avoided: ps_avoided,
-        ..Default::default()
-    });
+    record_event_if(
+        cfg.stats_tracking,
+        &StatEvent {
+            ts: unix_now_secs(),
+            tool: "memory_ops".into(),
+            calls: 1,
+            logical_ops: capped.len() as u64,
+            saved_bytes: saved_bytes as u64,
+            spilled_bytes: spilled_bytes as u64,
+            ps_spawns_avoided: ps_avoided,
+            ..Default::default()
+        },
+    );
 
     (all_ok, inline)
 }
@@ -371,38 +376,86 @@ enum Framing {
     Ndjson,
 }
 
-fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, Framing)>> {
+enum ReadError {
+    Io,
+    Parse(String),
+    FatalOversize(String, Framing),
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<Option<String>, ReadError> {
+    let mut buf: Vec<u8> = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
+        let avail = reader.fill_buf().map_err(|_| ReadError::Io)?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
         }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > limit {
+                reader.consume(take);
+                return Err(ReadError::FatalOversize(
+                    format!("MCP line exceeded {limit} byte limit"),
+                    Framing::Ndjson,
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let len = avail.len();
+            if buf.len() + len > limit {
+                reader.consume(len);
+                return Err(ReadError::FatalOversize(
+                    format!("MCP line exceeded {limit} byte limit"),
+                    Framing::Ndjson,
+                ));
+            }
+            buf.extend_from_slice(avail);
+            reader.consume(len);
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| ReadError::Parse(format!("Invalid UTF-8: {e}")))
+}
+
+fn read_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<(Value, Framing)>, ReadError> {
+    loop {
+        let Some(line) = read_bounded_line(reader, MAX_MCP_MESSAGE_BYTES)? else {
+            return Ok(None);
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with('{') {
-            let val: Value = serde_json::from_str(trimmed)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let val: Value =
+                serde_json::from_str(trimmed).map_err(|e| ReadError::Parse(e.to_string()))?;
             return Ok(Some((val, Framing::Ndjson)));
         }
         if trimmed.to_lowercase().starts_with("content-length:") {
             let len_str = trimmed["content-length:".len()..].trim();
             let content_len: usize = len_str
                 .parse()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            loop {
-                let mut hdr = String::new();
-                let hn = reader.read_line(&mut hdr)?;
-                if hn == 0 || hdr.trim().is_empty() {
+                .map_err(|e| ReadError::FatalOversize(format!("Invalid Content-Length: {e}"), Framing::ContentLength))?;
+            if content_len > MAX_MCP_MESSAGE_BYTES {
+                return Err(ReadError::FatalOversize(
+                    format!("Content-Length {content_len} exceeds {MAX_MCP_MESSAGE_BYTES} byte limit"),
+                    Framing::ContentLength,
+                ));
+            }
+            while let Some(hdr) = read_bounded_line(reader, MAX_MCP_HEADER_LINE_BYTES)? {
+                if hdr.trim().is_empty() {
                     break;
                 }
             }
             let mut body = vec![0u8; content_len];
-            reader.read_exact(&mut body)?;
-            let val: Value = serde_json::from_slice(&body)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            reader.read_exact(&mut body).map_err(|_| ReadError::Io)?;
+            let val: Value =
+                serde_json::from_slice(&body).map_err(|e| ReadError::Parse(e.to_string()))?;
             return Ok(Some((val, Framing::ContentLength)));
         }
     }
@@ -433,7 +486,7 @@ pub fn run_mcp_server() {
         let (msg, framing) = match read_mcp_message(&mut reader) {
             Ok(Some(pair)) => pair,
             Ok(None) => break,
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            Err(ReadError::Parse(e)) => {
                 let err_resp = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
@@ -447,7 +500,19 @@ pub fn run_mcp_server() {
                 }
                 continue;
             }
-            Err(_) => break,
+            Err(ReadError::FatalOversize(e, err_framing)) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Message too large / framing error: {e}")
+                    }
+                });
+                let _ = write_mcp_message(&mut writer, &err_resp, err_framing);
+                break;
+            }
+            Err(ReadError::Io) => break,
         };
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let id = msg.get("id").cloned();

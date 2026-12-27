@@ -803,3 +803,72 @@ fn v1_3_reindex_and_scan_secrets_workflow() {
     assert_eq!(sc1, 1, "out={s1_out}");
     assert!(s1_out.contains("src/leak.txt"), "out={s1_out}");
 }
+
+#[test]
+fn v1_3_1_redteam_security_and_reliability() {
+    let sb = Sandbox::new("v131");
+    let _ = run_bin(&sb, &["install", "--skip-doctor"], None);
+    let ws = sb.project_dir.to_str().unwrap();
+    let _ = run_bin(&sb, &["init", ws], None);
+
+    // 1. Oversized Content-Length (>16 MiB) on MCP stdio returns -32700 and exits cleanly
+    {
+        let mut child = Command::new(bin_path())
+            .arg("mcp")
+            .env("GEMINI_HOME", &sb.gemini_home)
+            .env("ANTIGRAVITY_MEMORY_HOME", &sb.mem_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn agy-mem mcp oversize");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        write!(stdin, "Content-Length: 999999999\r\n\r\n").unwrap();
+        stdin.flush().unwrap();
+        let resp = read_lsp_frame(&mut reader);
+        assert_eq!(resp["error"]["code"].as_i64(), Some(-32700), "resp={resp}");
+        drop(stdin);
+        let status = child.wait().expect("wait oversize");
+        assert!(status.success(), "mcp should exit cleanly on fatal oversize");
+    }
+
+    // 2. PreToolUse secret-guard blocks synthetic secret in apply_edits `new` & `replace` aliases
+    let synth_secret = format!("ghp_{}", "q".repeat(36));
+    for alias_key in ["new", "replace"] {
+        let payload = json!({
+            "cwd": ws,
+            "toolCall": {
+                "name": "mcp_agy-fast-mem_fm_apply_edits",
+                "args": {
+                    "cwd": ws,
+                    "edits": [{
+                        "path": ".agents/memory/gotchas.md",
+                        "hunks": [{ "old": "placeholder", alias_key: format!("secret = {synth_secret}") }]
+                    }]
+                }
+            }
+        })
+        .to_string();
+        let (hc, h_out, h_err) = run_bin(&sb, &["hook", "secret-guard"], Some(&payload));
+        assert_eq!(hc, 0, "stderr={h_err}");
+        let h_val: Value = serde_json::from_str(h_out.trim()).expect("hook json");
+        assert_eq!(
+            h_val["decision"].as_str(),
+            Some("deny"),
+            "alias `{alias_key}` bypassed secret-guard! out={h_out}"
+        );
+    }
+
+    // 3. resolve_memory_file refuses arbitrary file outside memory stores
+    let outside_doc = sb.root.join("outside_secret.md");
+    fs::write(&outside_doc, "# Outside Secret\nMust not be readable via outline.\n").unwrap();
+    let (oc, o_out, _) = run_bin(&sb, &["outline", outside_doc.to_str().unwrap(), ws], None);
+    assert_ne!(oc, 0, "outline must refuse file outside memory stores! out={o_out}");
+
+    // 4. clean-cache --dry-run succeeds cleanly without deleting memories
+    let (cc, c_out, c_err) = run_bin(&sb, &["clean-cache", "--dry-run"], None);
+    assert_eq!(cc, 0, "stderr={c_err}\nout={c_out}");
+    assert!(c_out.contains("DRY RUN"), "out={c_out}");
+    assert!(sb.project_dir.join(".agents").join("memory").join("INDEX.md").is_file());
+}

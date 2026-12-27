@@ -608,8 +608,10 @@ fn extract_memory_writes(payload: &Value) -> Vec<(String, String)> {
                     }
                     if let Some(hunks) = ed.get("hunks").and_then(|v| v.as_array()) {
                         for h in hunks {
-                            if let Some(r) = h.get("replacement").and_then(|v| v.as_str()) {
-                                texts.push(r.to_string());
+                            for key in ["replacement", "new", "replace"] {
+                                if let Some(r) = h.get(key).and_then(|v| v.as_str()) {
+                                    texts.push(r.to_string());
+                                }
                             }
                         }
                     }

@@ -1,7 +1,8 @@
 use crate::check::check_store;
 use crate::config::Config;
 use crate::paths::{
-    atomic_write_str, gemini_home, global_memory_dir, plugin_install_dir, rollback_dir, today_iso,
+    atomic_write_str, gemini_home, global_memory_dir, plugin_install_dir, rollback_dir,
+    spills_dir, today_iso, unix_now_secs,
 };
 use crate::savings::startup_savings_oneliner;
 use crate::templates;
@@ -9,7 +10,7 @@ use serde_json::{json, Value};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -28,10 +29,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         .flatten()
     {
         let sp = ent.path();
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let dp = dst.join(ent.file_name());
-        if sp.is_dir() {
+        if ft.is_dir() {
             copy_dir_recursive(&sp, &dp)?;
-        } else {
+        } else if ft.is_file() {
             fs::copy(&sp, &dp)
                 .map_err(|e| format!("Failed copying {} -> {}: {e}", sp.display(), dp.display()))?;
         }
@@ -43,7 +50,12 @@ fn remove_dir_best_effort(dir: &Path) -> bool {
     if let Ok(entries) = fs::read_dir(dir) {
         for ent in entries.flatten() {
             let p = ent.path();
-            if p.is_dir() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                let _ = fs::remove_file(&p).or_else(|_| fs::remove_dir(&p));
+            } else if ft.is_dir() {
                 let _ = remove_dir_best_effort(&p);
             } else {
                 let _ = fs::remove_file(&p);
@@ -90,11 +102,22 @@ fn move_dir_safe(src: &Path, dst: &Path) -> Result<bool, String> {
     Ok(removed_all)
 }
 
-/// Windows lock-safe binary upgrade: renames any live `.exe` to `.old` before copying.
+/// Windows lock-safe binary upgrade: cleans unlocked `.old` leftovers and rotates any live `.exe`
+/// (with timestamped fallback for back-to-back live upgrades) before copying the new binary.
 fn install_binary_lock_safe(cur_exe: &Path, target_bin: &Path) -> Result<(), String> {
-    let old_bin = target_bin.with_extension(if cfg!(windows) { "exe.old" } else { "old" });
-    if old_bin.exists() {
-        let _ = fs::remove_file(&old_bin);
+    if let Some(bin_dir) = target_bin.parent() {
+        if let Ok(entries) = fs::read_dir(bin_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file()
+                    && p.file_name()
+                        .map(|n| n.to_string_lossy().ends_with(".old"))
+                        .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
     }
     let same_path = fs::canonicalize(cur_exe)
         .ok()
@@ -104,13 +127,30 @@ fn install_binary_lock_safe(cur_exe: &Path, target_bin: &Path) -> Result<(), Str
     if same_path {
         return Ok(());
     }
-    if target_bin.exists() && fs::rename(target_bin, &old_bin).is_err() {
-        let _ = fs::remove_file(target_bin);
+
+    let mut rotated_old: Option<PathBuf> = None;
+    if target_bin.exists() {
+        let primary_old = target_bin.with_extension(if cfg!(windows) { "exe.old" } else { "old" });
+        if fs::rename(target_bin, &primary_old).is_ok() {
+            rotated_old = Some(primary_old);
+        } else {
+            let ts = unix_now_secs();
+            let fallback_old = target_bin.with_file_name(if cfg!(windows) {
+                format!("agy-mem.{ts}.exe.old")
+            } else {
+                format!("agy-mem.{ts}.old")
+            });
+            if fs::rename(target_bin, &fallback_old).is_ok() {
+                rotated_old = Some(fallback_old);
+            } else {
+                let _ = fs::remove_file(target_bin);
+            }
+        }
     }
     fs::copy(cur_exe, target_bin)
         .map_err(|e| format!("Failed copying binary to {}: {e}", target_bin.display()))?;
-    if old_bin.exists() {
-        let _ = fs::remove_file(&old_bin);
+    if let Some(ref old_p) = rotated_old {
+        let _ = fs::remove_file(old_p);
     }
     #[cfg(unix)]
     {
@@ -353,6 +393,9 @@ fn fetch_text_http(url: &str) -> Result<String, String> {
     let curl = Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -402,6 +445,9 @@ fn download_file_http(url: &str, dest: &Path) -> Result<(), String> {
     let curl = Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -508,10 +554,20 @@ pub fn cmd_update(check_only: bool, force: bool) -> Result<String, String> {
             .map_err(|e| format!("Failed reading SHA256SUMS.txt: {e}"))?;
         let expected_hash = sums_txt
             .lines()
-            .find(|l| l.contains(asset))
-            .and_then(|l| l.split_whitespace().next())
-            .map(|h| h.to_lowercase())
-            .ok_or_else(|| format!("Checksum for `{asset}` not found in SHA256SUMS.txt"))?;
+            .find_map(|l| {
+                let mut parts = l.split_whitespace();
+                let hash = parts.next()?;
+                let fname = parts.next()?.trim_start_matches('*');
+                if fname == asset
+                    && hash.len() == 64
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    Some(hash.to_lowercase())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| format!("Valid SHA-256 entry for `{asset}` not found in SHA256SUMS.txt"))?;
         let actual_hash = crate::sha256::sha256_file(&tmp_bin)?;
         if actual_hash != expected_hash {
             return Err(format!(
@@ -569,6 +625,58 @@ pub fn cmd_update(check_only: bool, force: bool) -> Result<String, String> {
 
     let _ = fs::remove_dir_all(&tmp_dir);
     result
+}
+
+pub fn cmd_clean_cache(dry_run: bool) -> Result<String, String> {
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+
+    let spills = spills_dir();
+    if spills.is_dir() {
+        if let Ok(entries) = fs::read_dir(&spills) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.file_type().is_file() {
+                        freed_bytes += meta.len();
+                        removed_files += 1;
+                        if !dry_run {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let bin_dir = plugin_install_dir().join("bin");
+    if bin_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&bin_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.file_type().is_file()
+                        && p.file_name()
+                            .map(|n| n.to_string_lossy().ends_with(".old"))
+                            .unwrap_or(false)
+                    {
+                        freed_bytes += meta.len();
+                        removed_files += 1;
+                        if !dry_run {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let prefix = if dry_run { "[DRY RUN] " } else { "" };
+    Ok(format!(
+        "{prefix}Cache cleanup complete: {removed_files} file(s) (~{:.1} KB) {} (Markdown memories, rollback backups, and live stats preserved).",
+        (freed_bytes as f64) / 1024.0,
+        if dry_run { "eligible to remove" } else { "removed" }
+    ))
 }
 
 pub fn cmd_uninstall() -> Result<(), String> {

@@ -28,6 +28,7 @@ fn print_usage() {
            agy-mem update    [--check] [--force]\n  \
            agy-mem uninstall\n  \
            agy-mem rollback\n  \
+           agy-mem clean-cache [--dry-run]\n  \
            agy-mem reindex   [workspace] [--apply]\n  \
            agy-mem scan-secrets [path] [--staged] [--exclude-tests] [--json]\n  \
            agy-mem mcp       (persistent stdio MCP server exposing warm `memory_ops`)\n  \
@@ -230,6 +231,16 @@ fn main() {
             if let Err(e) = install::cmd_rollback() {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
+            }
+        }
+        "clean-cache" => {
+            let f = parse_flags(&args[1..], 8);
+            match install::cmd_clean_cache(f.dry_run) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    process::exit(1);
+                }
             }
         }
         "update" => {

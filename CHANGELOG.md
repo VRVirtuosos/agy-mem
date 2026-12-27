@@ -4,6 +4,24 @@ All notable updates to **`agy-mem`** are documented in this file using clear, pl
 
 ---
 
+## v1.3.1 — Security Hardening, Lock-Free Stats Compaction, Bounded MCP Framing & `clean-cache`
+
+**Summary:** Backports all 8 applicable red-team security and reliability upgrades from `agy-fast-mem v1.2.0` into standalone **`agy-mem`** while preserving its single-tool `<= 1 KB` MCP footprint and zero extra crates.
+
+### Security Hardening
+- **Bounded 16 MiB MCP Framing & Anti-Desync (`src/mcp.rs`):** Added strict `16 MiB` bounded line and `Content-Length` reads (`read_bounded_line`), returning JSON-RPC `-32700` and cleanly closing the connection on fatal framing oversize to eliminate OOM and frame desync risks.
+- **Closed `PreToolUse` Secret-Guard Alias Bypass (`src/hooks.rs`):** Updated `extract_memory_writes` on batched `apply_edits` hunks to inspect `"replacement"`, `"new"`, and `"replace"` aliases.
+- **Canonical Memory-Path Containment (`src/paths.rs`):** Tightened `resolve_memory_file` so direct path arguments must have a `.md` extension and resolve canonically inside `~/.gemini/memory/` or `<workspace>/.agents/memory/` (refusing arbitrary files outside memory stores).
+- **Symlink-Safe Install/Rollback & Hardened SHA-256 Verification (`src/install.rs`, `install.ps1`, `install.sh`):** Made recursive directory copy/delete symlink-safe, enforced `--proto =https --tlsv1.2` on `curl` downloads, and switched `SHA256SUMS.txt` matching to exact 64-hex whitespace-token filename validation across Rust, PowerShell, and POSIX installers.
+
+### Reliability & Maintenance
+- **Lock-Free Atomic Stats Compaction & Zero Extra Config Reads (`src/stats.rs`, `src/mcp.rs`):** Compaction now atomically renames `stats.jsonl` to a unique `.compact.<pid>.<ts>.jsonl` file before merging into `stats-base.json` so concurrent subagents never drop events; `record_event_if` avoids re-reading `config.toml` on every `memory_ops` call.
+- **Back-to-Back Live Windows Upgrade Rotation (`src/install.rs`):** `install_binary_lock_safe` cleans unlocked `*.old` binaries and falls back to timestamped `agy-mem.<ts>.exe.old` when an older `.exe.old` is still held open.
+- **Exact `reindex` Link Parsing & Quoted Staged-Diff Paths (`src/write.rs`, `src/secrets.rs`):** Fixed `cmd_reindex` to parse exact `](target.md)` links and escape `|` -> `/` in derived table cells, and fixed `scan-secrets --staged` for quoted git diff paths.
+- **Safe Cache Cleanup (`agy-mem clean-cache [--dry-run]`):** Prunes temporary spill files and stale `.old` binaries without touching Markdown memories, rollback backups, or live stats.
+
+---
+
 ## v1.3.0 — POSIX `install.sh`, Pure-Rust SHA-256 Self-Updater, Non-Destructive `reindex` & Standalone `scan-secrets`
 
 **Summary:** Backports the applicable distribution, security, and memory-maintenance upgrades from `agy-fast-mem v1.1.0` while keeping **`agy-mem`** ultra-lightweight (~1.3 MB, zero extra crates).

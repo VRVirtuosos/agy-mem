@@ -55,10 +55,11 @@ curl -fsSL https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.sh
 curl -fsSL https://raw.githubusercontent.com/VRVirtuosos/agy-mem/main/install.sh | sh -s -- --replace-node
 ```
 
-### Self-Update Anytime
+### Self-Update & Cache Hygiene Anytime
 ```powershell
-agy-mem update --check   # Check for a newer GitHub Release without modifying files
-agy-mem update           # Pure-Rust SHA-256 verified update (preserves --no-mcp / --lazy)
+agy-mem update --check       # Check for a newer GitHub Release without modifying files
+agy-mem update               # Pure-Rust SHA-256 verified update (preserves --no-mcp / --lazy)
+agy-mem clean-cache --dry-run # Preview pruning temporary spill & .old files (keeps memories & stats)
 ```
 
 Or download the binary for your OS from [**GitHub Releases**](https://github.com/VRVirtuosos/agy-mem/releases/latest) and run:

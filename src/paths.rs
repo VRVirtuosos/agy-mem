@@ -76,6 +76,60 @@ pub fn normalize_slashes_lower(p: &str) -> String {
     p.replace('\\', "/").to_lowercase()
 }
 
+pub fn strip_win_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+pub fn normalize_path_key(p: &Path) -> String {
+    let clean = strip_win_verbatim(p).to_string_lossy().replace('\\', "/");
+    let trimmed = clean.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn canonicalize_nearest(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return strip_win_verbatim(&c);
+    }
+    let mut cur = p.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        tail.push(name);
+        if !cur.pop() {
+            break;
+        }
+    }
+    let mut base = fs::canonicalize(&cur)
+        .map(|c| strip_win_verbatim(&c))
+        .unwrap_or(cur);
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+pub fn path_is_inside(child: &Path, parent: &Path) -> bool {
+    let c = normalize_path_key(child);
+    let p = normalize_path_key(parent);
+    if c == p {
+        return true;
+    }
+    c.starts_with(&format!("{p}/"))
+}
+
 pub fn estimate_tokens(chars: usize) -> usize {
     chars.div_ceil(4)
 }
@@ -285,23 +339,39 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
         return None;
     }
 
+    let g_dir = global_memory_dir();
+    let g_canon = canonicalize_nearest(&g_dir);
+    let p_dir_opt = find_project_memory_dir(workspace, false);
+    let p_canon_opt = p_dir_opt.as_deref().map(canonicalize_nearest);
+
     let direct = PathBuf::from(trimmed);
     if direct.is_file() {
-        let rel = direct
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| trimmed.to_string());
-        let norm = normalize_slashes_lower(&direct.to_string_lossy());
-        let scope = if norm.contains("/.gemini/memory/") {
-            "global"
-        } else {
-            "project"
-        };
-        return Some(MemoryFile {
-            scope: scope.to_string(),
-            rel_name: rel,
-            full_path: direct,
-        });
+        let is_md = direct
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("md"))
+            .unwrap_or(false);
+        if is_md {
+            let direct_canon = canonicalize_nearest(&direct);
+            let in_global = path_is_inside(&direct_canon, &g_canon);
+            let in_project = p_canon_opt
+                .as_ref()
+                .map(|pc| path_is_inside(&direct_canon, pc))
+                .unwrap_or(false);
+            if in_global || in_project {
+                let rel = direct_canon
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| trimmed.to_string());
+                let scope = if in_global { "global" } else { "project" };
+                return Some(MemoryFile {
+                    scope: scope.to_string(),
+                    rel_name: rel,
+                    full_path: direct_canon,
+                });
+            }
+        }
+        return None;
     }
 
     let mut candidates = vec![trimmed.to_string()];
@@ -309,36 +379,42 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
         candidates.push(format!("{trimmed}.md"));
     }
 
-    let try_dir = |dir: &Path, scope: &str| -> Option<MemoryFile> {
+    let try_dir = |dir: &Path, dir_canon: &Path, scope: &str| -> Option<MemoryFile> {
         for cand in &candidates {
             let direct_fp = dir.join(cand);
             if direct_fp.is_file() {
-                return Some(MemoryFile {
-                    scope: scope.to_string(),
-                    rel_name: cand.replace('\\', "/"),
-                    full_path: direct_fp,
-                });
+                let fp_canon = canonicalize_nearest(&direct_fp);
+                if path_is_inside(&fp_canon, dir_canon) {
+                    return Some(MemoryFile {
+                        scope: scope.to_string(),
+                        rel_name: cand.replace('\\', "/"),
+                        full_path: fp_canon,
+                    });
+                }
             }
             for sub in ["local", "archive"] {
                 let sub_fp = dir.join(sub).join(cand);
                 if sub_fp.is_file() {
-                    return Some(MemoryFile {
-                        scope: format!("{scope}:{sub}"),
-                        rel_name: format!("{sub}/{cand}"),
-                        full_path: sub_fp,
-                    });
+                    let fp_canon = canonicalize_nearest(&sub_fp);
+                    if path_is_inside(&fp_canon, dir_canon) {
+                        return Some(MemoryFile {
+                            scope: format!("{scope}:{sub}"),
+                            rel_name: format!("{sub}/{cand}"),
+                            full_path: fp_canon,
+                        });
+                    }
                 }
             }
         }
         None
     };
 
-    if let Some(proj_dir) = find_project_memory_dir(workspace, false) {
-        if let Some(mf) = try_dir(&proj_dir, "project") {
+    if let (Some(proj_dir), Some(proj_canon)) = (p_dir_opt.as_deref(), p_canon_opt.as_deref()) {
+        if let Some(mf) = try_dir(proj_dir, proj_canon, "project") {
             return Some(mf);
         }
     }
-    try_dir(&global_memory_dir(), "global")
+    try_dir(&g_dir, &g_canon, "global")
 }
 
 pub fn extract_links_header(content: &str) -> Vec<String> {

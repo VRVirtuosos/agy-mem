@@ -62,7 +62,7 @@ download() {
   url="$1"
   out="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 10 --max-time 120 "$url" -o "$out"
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 "$url" -o "$out"
   elif command -v wget >/dev/null 2>&1; then
     wget -qO "$out" "$url"
   else
@@ -78,12 +78,13 @@ echo "Downloading $ASSET from $BASE_URL ..."
 download "$BASE_URL/$ASSET" "$BIN_PATH"
 download "$BASE_URL/SHA256SUMS.txt" "$SUMS_PATH"
 
-EXPECTED="$(grep " $ASSET\$" "$SUMS_PATH" | awk '{print $1}' | head -n 1 || true)"
+EXPECTED="$(awk -v target="$ASSET" '{
+  f = $2;
+  sub(/^\*/, "", f);
+  if (f == target && $1 ~ /^[0-9A-Fa-f]{64}$/) { print $1; exit }
+}' "$SUMS_PATH")"
 if [ -z "$EXPECTED" ]; then
-  EXPECTED="$(grep "$ASSET" "$SUMS_PATH" | awk '{print $1}' | head -n 1 || true)"
-fi
-if [ -z "$EXPECTED" ]; then
-  echo "ERROR: Could not find SHA-256 entry for $ASSET in SHA256SUMS.txt" >&2
+  echo "ERROR: Could not find valid 64-hex SHA-256 entry for $ASSET in SHA256SUMS.txt" >&2
   exit 1
 fi
 

@@ -35,11 +35,21 @@ try {
   Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $exePath -UseBasicParsing
   Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
 
-  $expectedLine = (Get-Content $sumsPath | Where-Object { $_ -match [regex]::Escape($asset) } | Select-Object -First 1)
-  if (-not $expectedLine) {
-    throw "Could not find checksum for $asset in SHA256SUMS.txt"
+  $expectedHash = $null
+  foreach ($line in (Get-Content $sumsPath)) {
+    $tokens = $line.Trim() -split '\s+'
+    if ($tokens.Length -ge 2) {
+      $candHash = $tokens[0].ToLowerInvariant()
+      $candFile = $tokens[1].TrimStart('*')
+      if ($candFile -eq $asset -and $candHash -match '^[0-9a-f]{64}$') {
+        $expectedHash = $candHash
+        break
+      }
+    }
   }
-  $expectedHash = ($expectedLine.Trim() -split '\s+')[0].ToLowerInvariant()
+  if (-not $expectedHash) {
+    throw "Could not find valid 64-hex SHA-256 checksum for $asset in SHA256SUMS.txt"
+  }
   $actualHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($actualHash -ne $expectedHash) {
     throw "SHA-256 mismatch for $asset! Expected $expectedHash, got $actualHash"
