@@ -1,5 +1,5 @@
 use crate::paths::{
-    atomic_write_str, days_since_iso, extract_iso_date, extract_verified_date,
+    atomic_write_str, days_since_iso, display_path, extract_iso_date, extract_verified_date,
     find_project_memory_dir, list_md_files, parse_frontmatter, read_clean, today_iso,
 };
 use crate::secrets::detect_secrets;
@@ -162,7 +162,10 @@ fn find_similar_lesson(existing: &str, sym: &str, cause: &str) -> Option<(String
             return Some((ex_sym, true));
         }
         let ex_combined = format!("{ex_sym} {ex_cause}");
-        if jaccard_similar(&ex_combined, &cand_combined, 0.75, 3) {
+        if !has_conflicting_discriminators(&ex_combined, &cand_combined)
+            && (jaccard_similar(&ex_sym, sym, 0.80, 3)
+                || jaccard_similar(&ex_combined, &cand_combined, 0.75, 3))
+        {
             return Some((ex_sym, false));
         }
     }
@@ -246,7 +249,7 @@ pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Re
     next_body.push('\n');
 
     atomic_write_str(&target, &next_body)?;
-    Ok(format!("Recorded lesson in {}:\n  {entry}", target.display()))
+    Ok(format!("Recorded lesson in {}:\n  {entry}", display_path(&target)))
 }
 
 pub fn cmd_handoff(
@@ -257,9 +260,16 @@ pub fn cmd_handoff(
     blockers: Option<&str>,
 ) -> Result<String, String> {
     let st_low = status.trim().to_lowercase();
-    if st_low != "active" && st_low != "idle" {
-        return Err("Invalid --status value. Expected `active` or `idle`.".into());
-    }
+    let canonical_status = match st_low.as_str() {
+        "active" | "open" => "ACTIVE",
+        "in_progress" | "in-progress" | "wip" => "IN_PROGRESS",
+        "idle" | "done" | "complete" | "completed" | "closed" | "none" => "IDLE",
+        _ => {
+            return Err(
+                "Invalid --status value. Expected `active`, `in_progress`, or `idle`.".into(),
+            );
+        }
+    };
 
     let mem_dir = require_project_mem_dir(workspace)?;
     let proj_name = mem_dir
@@ -270,14 +280,14 @@ pub fn cmd_handoff(
         .unwrap_or_else(|| "project".into());
     let today = today_iso();
 
-    let body = if st_low == "idle" {
+    let body = if canonical_status == "IDLE" {
         format!(
             "# Active Hand-Off ({proj_name})\nStatus: IDLE\nUpdated: {today}\n\n- No active mid-task checklist.\n"
         )
     } else {
         let mut lines = vec![
             format!("# Active Hand-Off ({proj_name})"),
-            "Status: ACTIVE".to_string(),
+            format!("Status: {canonical_status}"),
             format!("Updated: {today}"),
             String::new(),
         ];
@@ -322,8 +332,8 @@ pub fn cmd_handoff(
     atomic_write_str(&target, &body)?;
     Ok(format!(
         "Updated {} -> Status: {} ({} lines)",
-        target.display(),
-        if st_low == "idle" { "IDLE" } else { "ACTIVE" },
+        display_path(&target),
+        canonical_status,
         body.lines().count()
     ))
 }
@@ -462,7 +472,7 @@ pub fn cmd_archive(
 
         out_lines.push(format!(
             "Archived {moved_entries} entry(ies) from {rel_name} -> {} (older than {older_than_days}d)",
-            dest.display()
+            display_path(&dest)
         ));
     }
 
@@ -619,7 +629,7 @@ pub fn cmd_reindex(workspace: &Path, dry_run: bool) -> Result<String, String> {
     let prefix = if dry_run { "[DRY RUN] " } else { "" };
     let mut msg = format!(
         "{prefix}Memory Reindex ({}): {} date(s) refreshed, {} orphan(s) added, {} dead link(s) flagged",
-        mem_dir.display(),
+        display_path(&mem_dir),
         dates_refreshed.len(),
         added_rows.len(),
         dead_links.len()

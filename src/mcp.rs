@@ -96,7 +96,10 @@ pub struct MemoryOp {
     pub status: Option<String>,
     #[serde(default)]
     pub goal: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::paths::deserialize_opt_string_or_vec"
+    )]
     pub next: Option<Vec<String>>,
     #[serde(default)]
     pub blockers: Option<String>,

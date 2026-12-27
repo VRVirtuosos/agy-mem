@@ -1,7 +1,7 @@
 use crate::check::LIMIT_TOPIC;
 use crate::config::Config;
 use crate::paths::{
-    days_since_iso, extract_iso_date, extract_verified_date, find_project_memory_dir,
+    days_since_iso, display_path, extract_iso_date, extract_verified_date, find_project_memory_dir,
     global_memory_dir, parse_frontmatter, read_clean,
 };
 use crate::secrets::{detect_secrets, is_memory_path};
@@ -449,13 +449,13 @@ pub fn build_session_start_message(
                     let rows = compress_index_md(p_trimmed);
                     sections.push(format!(
                         "P:{proj_name}({}){ctx_suffix}:\n{}",
-                        mem_dir.display(),
+                        display_path(&mem_dir),
                         rows.join("\n")
                     ));
                 } else {
                     sections.push(format!(
                         "### Project Memory Index: {proj_name} ({}){ctx_suffix}\n{p_trimmed}",
-                        mem_dir.display()
+                        display_path(&mem_dir)
                     ));
                 }
                 warnings.extend(quick_health_scan(

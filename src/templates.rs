@@ -19,7 +19,7 @@ pub const LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 pub const PLUGIN_JSON: &str = r#"{
   "name": "agy-mem",
   "displayName": "agy-mem",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Fast, single-binary Rust local Markdown AI memory engine for Antigravity: compact ~3ms SessionStart recall, RegexSet secret guard, optional warm memory_ops MCP tool, BM25 + fuzzy search, live stats ledger, and instant rollback.",
   "logo": "assets/logo.svg",
   "license": "MIT",

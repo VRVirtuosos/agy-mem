@@ -1,8 +1,8 @@
 use crate::check::check_store;
 use crate::config::Config;
 use crate::paths::{
-    atomic_write_str, gemini_home, global_memory_dir, plugin_install_dir, rollback_dir,
-    spills_dir, today_iso, unix_now_secs,
+    atomic_write_str, display_path, gemini_home, global_memory_dir, plugin_install_dir,
+    rollback_dir, spills_dir, strip_win_verbatim, today_iso, unix_now_secs,
 };
 use crate::savings::startup_savings_oneliner;
 use crate::templates;
@@ -161,7 +161,9 @@ fn install_binary_lock_safe(cur_exe: &Path, target_bin: &Path) -> Result<(), Str
 }
 
 pub fn cmd_init_msg(workspace: &Path) -> Result<String, String> {
-    let ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let ws = strip_win_verbatim(
+        &fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()),
+    );
     let mem_dir = ws.join(".agents").join("memory");
     let proj_name = ws
         .file_name()
@@ -170,7 +172,7 @@ pub fn cmd_init_msg(workspace: &Path) -> Result<String, String> {
     let today = today_iso();
 
     fs::create_dir_all(&mem_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", mem_dir.display()))?;
+        .map_err(|e| format!("Failed creating {}: {e}", display_path(&mem_dir)))?;
 
     let write_if_missing = |name: &str, content: String| -> Result<(), String> {
         let fp = mem_dir.join(name);
@@ -200,7 +202,7 @@ pub fn cmd_init_msg(workspace: &Path) -> Result<String, String> {
         }
     }
 
-    Ok(format!("Initialized project memory at {}", mem_dir.display()))
+    Ok(format!("Initialized project memory at {}", display_path(&mem_dir)))
 }
 
 pub fn cmd_init(workspace: &Path) -> Result<(), String> {
@@ -744,7 +746,13 @@ fn run_shell_hook(
     let t0 = Instant::now();
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
-        c.args(["/c", command]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.arg("/S")
+                .arg("/C")
+                .raw_arg(format!("\"{}\"", command.trim()));
+        }
         c
     } else {
         let mut c = Command::new("sh");

@@ -986,3 +986,63 @@ fn v1_4_frontmatter_walktest_context_and_jaccard_dedup() {
     assert_eq!(e2c, 0);
     assert!(e1_out.contains("Recorded lesson") && e2_out.contains("Recorded lesson"), "env discriminator blocked distinct beta/prod: {e1_out} / {e2_out}");
 }
+
+#[test]
+fn v1_4_1_dogfood_parity_fixes() {
+    let sb = Sandbox::new("v1_4_1_dogfood");
+    let ws_path = &sb.project_dir;
+    let ws = &ws_path.to_string_lossy().to_string();
+
+    // 1. --workspace flag & clean Windows paths without `\\?\`
+    let (ic, i_out, i_err) = run_bin(&sb, &["init", "--workspace", ws], None);
+    assert_eq!(ic, 0, "init --workspace failed: {i_err}");
+    assert!(!i_out.contains(r"\\?\"), "init leaked Windows verbatim prefix: {i_out}");
+
+    let mem = ws_path.join(".agents").join("memory");
+    fs::write(
+        mem.join("notes.md"),
+        "# Notes\n\n## Details\n- Workspace-relative lookup verified.\n",
+    )
+    .unwrap();
+    fs::write(ws_path.join("outside.md"), "# Outside\nDo not expose.\n").unwrap();
+
+    // 2. Workspace-relative memory path works in outline/read, outside.md still blocked
+    let (oc, o_out, o_err) = run_bin(&sb, &["outline", ".agents/memory/notes.md", "--workspace", ws], None);
+    assert_eq!(oc, 0, "workspace-relative outline failed: {o_err}\n{o_out}");
+    assert!(o_out.contains("[project] notes.md"), "unexpected outline output: {o_out}");
+
+    let (rc, r_out, r_err) = run_bin(&sb, &["read", ".agents/memory/notes.md", "--section", "Details", "--workspace", ws], None);
+    assert_eq!(rc, 0, "workspace-relative read failed: {r_err}\n{r_out}");
+    assert!(r_out.contains("Workspace-relative lookup verified."), "unexpected read output: {r_out}");
+
+    let (bad_c, _, _) = run_bin(&sb, &["outline", "outside.md", "--workspace", ws], None);
+    assert_ne!(bad_c, 0, "outside.md must remain blocked");
+
+    // 3. SessionStart clean path without `\\?\`
+    let hook_in = json!({ "cwd": ws }).to_string();
+    let (hc, h_out, _) = run_bin(&sb, &["hook", "session-start"], Some(&hook_in));
+    assert_eq!(hc, 0);
+    assert!(!h_out.contains(r"\\?\"), "SessionStart leaked Windows verbatim prefix: {h_out}");
+
+    // 4. Unified lesson dedup & check parity (near-duplicate symptom with slightly different cause word deduped,
+    //    while distinct port/env discriminator still preserved)
+    let (l1c, l1_out, _) = run_bin(&sb, &["lesson", "Port 3000 binding fails on beta server", "Socket bound by zombie process", "Kill stale process", "--workspace", ws], None);
+    let (l2c, l2_out, _) = run_bin(&sb, &["lesson", "Port 3000 binding fails on beta", "Socket bound by stale process", "Kill stale process", "--workspace", ws], None);
+    let (l3c, l3_out, _) = run_bin(&sb, &["lesson", "Port 8080 binding fails on prod server", "Firewall conflict on prod port 8080", "Open prod port 8080", "--workspace", ws], None);
+    assert_eq!(l1c, 0);
+    assert_eq!(l2c, 0);
+    assert_eq!(l3c, 0);
+    assert!(l1_out.contains("Recorded lesson") && !l1_out.contains(r"\\?\"), "l1 failed: {l1_out}");
+    assert!(l2_out.contains("similar lesson exists"), "near-duplicate symptom was not deduped: {l2_out}");
+    assert!(l3_out.contains("Recorded lesson"), "distinct port/env lesson was falsely deduped: {l3_out}");
+
+    // 5. Handoff accepts IN_PROGRESS status and single-string `next` via CLI/MCP
+    let (hfc, hf_out, hf_err) = run_bin(&sb, &["handoff", "--workspace", ws, "--status", "in_progress", "--goal", "Ship v1.4.1", "--next", "Verify CI"], None);
+    assert_eq!(hfc, 0, "handoff in_progress failed: {hf_err}\n{hf_out}");
+    assert!(hf_out.contains("Status: IN_PROGRESS") && !hf_out.contains(r"\\?\"), "unexpected handoff output: {hf_out}");
+
+    // 6. Invalid doctor --workspace fails cleanly with explicit message
+    let (dc_bad, _, d_bad_err) = run_bin(&sb, &["doctor", "--workspace", "nonexistent_dir_xyz_999"], None);
+    assert_ne!(dc_bad, 0);
+    assert!(d_bad_err.contains("Workspace directory not found"), "expected explicit doctor dir error: {d_bad_err}");
+}

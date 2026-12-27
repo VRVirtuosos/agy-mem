@@ -4,6 +4,18 @@ All notable updates to **`agy-mem`** are documented in this file using clear, pl
 
 ---
 
+## v1.4.1 — Dogfood Parity Polish: Workspace-Relative Memory Paths, Clean Windows Paths & Consistent Lesson Deduplication
+
+**Summary:** Backports all applicable real-world dogfood fixes from **`agy-fast-mem v1.3.1`** into standalone **`agy-mem`** while preserving **1 MCP tool (`<= 1 KB` schema)** and **zero new dependencies**.
+
+### Fixes & Ergonomics
+- **Workspace-Relative Memory Paths (`src/paths.rs`):** `resolve_memory_file` now resolves workspace-relative paths such as `.agents/memory/<topic>.md` against the target `workspace` (in addition to bare filenames and absolute paths) while maintaining strict canonical `path_is_inside` containment checks and accurate `local/` / `archive/` scopes.
+- **Clean Windows Display Paths Without `\\?\` Prefix (`src/paths.rs`, `src/hooks.rs`, `src/install.rs`, `src/write.rs`):** Added `display_path()` and applied `strip_win_verbatim()` in `find_project_memory_dir` and `cmd_init_msg` so `SessionStart`, `init`, `lesson`, `handoff`, `reindex`, and `archive` emit clean Windows paths (`D:\...`) instead of raw `\\?\D:\...` prefixes, and fixed `find_project_memory_dir`'s home-directory boundary comparison on Windows.
+- **Unified `lesson` Deduplication & `check` Parity (`src/write.rs`):** `find_similar_lesson` now checks both symptom Jaccard (`>= 0.80`) and combined `symptom + cause` Jaccard (`>= 0.75`) — guarded by full combined discriminator checks (numeric tokens + env/platform pairs) — so `lesson` never appends a near-duplicate that `check` would immediately warn on.
+- **Forgiving CLI & MCP Inputs (`src/main.rs`, `src/mcp.rs`, `src/write.rs`, `src/install.rs`):** Added `--workspace` / `-w` / `--cwd` flag support across CLI subcommands plus explicit directory validation in `doctor`; allowed `memory_ops.handoff.next` to accept either a single string or an array of strings; expanded `handoff --status` to accept `in_progress` / `wip` / `open` / `done` alongside `active` / `idle`; and switched Windows `run_shell_hook` to `cmd /S /C` via `raw_arg` for clean quoting.
+
+---
+
 ## v1.4.0 — Optional YAML Frontmatter, Full ICM "Walk Test" Link Verification, Zero-Cost `CONTEXT.md` Awareness & Discriminator-Safe Lesson Deduplication
 
 **Summary:** Brings all 4 applicable memory-intelligence upgrades from **`agy-fast-mem v1.3.0`** into standalone **`agy-mem`** — adding optional YAML frontmatter (`tags`, `status`, `updated`, `links`/`consumes`/`produces`), zero-regex full walk-test link verification across all memory files, symlink-safe zero-cost `CONTEXT.md` awareness in `SessionStart`, and discriminator-safe Jaccard lesson deduplication — while keeping **1 MCP tool (`<= 1 KB` schema)**, **zero new third-party crates**, and **0 extra tokens** when optional features aren't used.

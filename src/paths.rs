@@ -87,6 +87,30 @@ pub fn strip_win_verbatim(p: &Path) -> PathBuf {
     }
 }
 
+pub fn display_path(p: &Path) -> String {
+    strip_win_verbatim(p).to_string_lossy().to_string()
+}
+
+pub fn deserialize_opt_string_or_vec<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    let opt = Option::<OneOrMany>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(arr) => arr,
+    }))
+}
+
 pub fn normalize_path_key(p: &Path) -> String {
     let clean = strip_win_verbatim(p).to_string_lossy().replace('\\', "/");
     let trimmed = clean.trim_end_matches('/');
@@ -249,8 +273,10 @@ pub fn enforce_inline_cap(
 }
 
 pub fn find_project_memory_dir(start: &Path, require_index: bool) -> Option<PathBuf> {
-    let mut cur = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
-    let home_lower = home_dir().to_string_lossy().to_lowercase();
+    let mut cur = strip_win_verbatim(
+        &fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf()),
+    );
+    let home_key = normalize_path_key(&home_dir());
     for _ in 0..6 {
         let cand = cur.join(".agents").join("memory");
         let ok = if require_index {
@@ -265,7 +291,7 @@ pub fn find_project_memory_dir(start: &Path, require_index: bool) -> Option<Path
             return None;
         }
         let parent = cur.parent()?.to_path_buf();
-        if parent == cur || parent.to_string_lossy().to_lowercase() == home_lower {
+        if parent == cur || normalize_path_key(&parent) == home_key {
             break;
         }
         cur = parent;
@@ -344,8 +370,20 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
     let p_dir_opt = find_project_memory_dir(workspace, false);
     let p_canon_opt = p_dir_opt.as_deref().map(canonicalize_nearest);
 
-    let direct = PathBuf::from(trimmed);
-    if direct.is_file() {
+    let raw_direct = PathBuf::from(trimmed);
+    let direct_candidate = if raw_direct.is_file() {
+        Some(raw_direct)
+    } else if !raw_direct.is_absolute() {
+        let ws_joined = workspace.join(&raw_direct);
+        if ws_joined.is_file() {
+            Some(ws_joined)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(direct) = direct_candidate {
         let is_md = direct
             .extension()
             .and_then(|e| e.to_str())
@@ -359,13 +397,31 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
                 .map(|pc| path_is_inside(&direct_canon, pc))
                 .unwrap_or(false);
             if in_global || in_project {
+                let (base_scope, base_canon) = if in_global {
+                    ("global", &g_canon)
+                } else {
+                    ("project", p_canon_opt.as_ref().unwrap())
+                };
                 let rel = direct_canon
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| trimmed.to_string());
-                let scope = if in_global { "global" } else { "project" };
+                    .strip_prefix(base_canon)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        direct_canon
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| trimmed.to_string())
+                    });
+                let scope = if rel.starts_with("local/") {
+                    format!("{base_scope}:local")
+                } else if rel.starts_with("archive/") {
+                    format!("{base_scope}:archive")
+                } else {
+                    base_scope.to_string()
+                };
                 return Some(MemoryFile {
-                    scope: scope.to_string(),
+                    scope,
                     rel_name: rel,
                     full_path: direct_canon,
                 });
