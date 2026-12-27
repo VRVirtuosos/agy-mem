@@ -4,6 +4,22 @@ All notable updates to **`agy-mem`** are documented in this file using clear, pl
 
 ---
 
+## v1.4.0 — Optional YAML Frontmatter, Full ICM "Walk Test" Link Verification, Zero-Cost `CONTEXT.md` Awareness & Discriminator-Safe Lesson Deduplication
+
+**Summary:** Brings all 4 applicable memory-intelligence upgrades from **`agy-fast-mem v1.3.0`** into standalone **`agy-mem`** — adding optional YAML frontmatter (`tags`, `status`, `updated`, `links`/`consumes`/`produces`), zero-regex full walk-test link verification across all memory files, symlink-safe zero-cost `CONTEXT.md` awareness in `SessionStart`, and discriminator-safe Jaccard lesson deduplication — while keeping **1 MCP tool (`<= 1 KB` schema)**, **zero new third-party crates**, and **0 extra tokens** when optional features aren't used.
+
+### What's New
+- **Optional YAML Frontmatter (`src/paths.rs`, `src/search.rs`, `src/write.rs`, `src/hooks.rs`):** Added a zero-regex, zero-crate `parse_frontmatter` parser (triggers strictly when line 1 is `---`, closing `---`/`...` appears within lines `2..=35`, and at least one valid `key: value` line exists — immune to horizontal rules and YAML `# comments`). Supports:
+  - `tags` / `keywords` (flow `[a, b]` or block `- item`): adds a `+4.0` BM25 search score boost and feeds `reindex` `Keywords` automatically.
+  - `status`: downranks `deprecated` / `superseded` topics by `0.5×` in search, and drives `ACTIVE.md` `IDLE`/`ACTIVE` detection cleanly without leaking YAML keys into compact `ACTIVE(...)`.
+  - `updated` / `last_updated` / `verified`: unified frontmatter-aware `extract_verified_date` shared across `SessionStart`, `check`, and `reindex`.
+  - `links` / `consumes` / `produces`: merged seamlessly into `extract_links_header`.
+- **Full ICM "Walk Test" Link Verification (`src/paths.rs`, `src/check.rs`):** Replaced regex link checks with a single-pass `O(n)` zero-regex `extract_md_links` scanner that skips frontmatter, fenced code blocks, inline backticks, images (`![...]`), external URIs, and `#anchors`, strips titles/fragments/queries, and validates every sibling `.md` (`error`) and relative path (`warn`) across `INDEX.md`, topic files, and `ACTIVE.md` with canonical `path_is_inside` containment checks. Also warns when `ACTIVE.md` lacks a recognized `Status:`.
+- **Zero-Cost `CONTEXT.md` Awareness (`src/hooks.rs`):** `SessionStart` checks for a regular (non-symlink) `<workspace>/CONTEXT.md` file and appends ` | ctx:CONTEXT.md` to `P:<proj>(...)` (or emits a 1-line `Ctx(<proj>): CONTEXT.md` when project memory isn't initialized yet). Adds **0 tokens** when absent and never reads file contents (100% prompt-injection-safe).
+- **Discriminator-Safe Jaccard Lesson Deduplication (`src/write.rs`, `src/check.rs`):** `agy-mem lesson` now catches paraphrased duplicate lessons (`>= 0.75` Jaccard + `>= 3` shared non-stopword tokens across symptom + cause) while strictly guarding against false merges on differing numeric tokens (`3000` vs `8080`, `502` vs `504`) or conflicting env/platform discriminators (`beta`/`prod`, `windows`/`linux`/`macos`, `primary`/`replica`, `client`/`server`, `lsl`/`slua`). `agy-mem check` also warns on near-duplicate lesson pairs (`>= 0.80`).
+
+---
+
 ## v1.3.1 — Security Hardening, Lock-Free Stats Compaction, Bounded MCP Framing & `clean-cache`
 
 **Summary:** Backports all 8 applicable red-team security and reliability upgrades from `agy-fast-mem v1.2.0` into standalone **`agy-mem`** while preserving its single-tool `<= 1 KB` MCP footprint and zero extra crates.

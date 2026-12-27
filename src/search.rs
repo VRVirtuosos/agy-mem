@@ -1,6 +1,6 @@
 use crate::paths::{
     estimate_tokens, extract_links_header, find_project_memory_dir, global_memory_dir,
-    list_md_files_with_archive, read_clean, MemoryFile,
+    list_md_files_with_archive, parse_frontmatter, read_clean, MemoryFile,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +18,8 @@ pub struct SectionDoc {
     pub lines: Vec<String>,
     pub file_chars: usize,
     pub related_links: Vec<String>,
+    tags_lower: Vec<String>,
+    is_deprecated: bool,
     raw_lower: String,
     heading_lower: String,
     file_lower: String,
@@ -182,17 +184,24 @@ fn detect_fence_marker(trimmed: &str) -> Option<(char, usize)> {
     }
 }
 
-/// Splits Markdown content into sections, properly ignoring `# comments` inside fenced code blocks.
+/// Splits Markdown content into sections, skipping optional YAML frontmatter (preserving exact
+/// 1-based line numbers) and ignoring `# comments` inside fenced code blocks.
 pub fn split_sections(
     scope: &str,
     file: &str,
     full_path: &str,
     content: &str,
 ) -> Vec<SectionDoc> {
+    let fm = parse_frontmatter(content);
+    let tags_lower = fm.tags;
+    let is_deprecated = fm.status.is_some_and(|s| {
+        s.eq_ignore_ascii_case("deprecated") || s.eq_ignore_ascii_case("superseded")
+    });
+
     let mut sections = Vec::new();
     let mut cur_heading = "(top)".to_string();
     let mut cur_level = 0usize;
-    let mut cur_start = 1usize;
+    let mut cur_start = fm.body_start_idx + 1;
     let mut cur_lines: Vec<String> = Vec::new();
     let mut active_fence: Option<(char, usize)> = None;
 
@@ -228,6 +237,8 @@ pub fn split_sections(
             lines,
             file_chars,
             related_links: related_links.clone(),
+            tags_lower: tags_lower.clone(),
+            is_deprecated,
             raw_lower,
             heading_lower,
             file_lower,
@@ -236,7 +247,7 @@ pub fn split_sections(
         });
     };
 
-    for (i, line) in content.lines().enumerate() {
+    for (i, line) in content.lines().enumerate().skip(fm.body_start_idx) {
         let trimmed = line.trim_start();
 
         if let Some((f_char, f_len)) = active_fence {
@@ -266,13 +277,20 @@ pub fn split_sections(
 
         if heading_level > 0 && trimmed.len() > heading_level + 1 {
             if !cur_lines.is_empty() {
-                flush(
-                    &mut sections,
-                    cur_heading,
-                    cur_level,
-                    cur_start,
-                    std::mem::take(&mut cur_lines),
-                );
+                let only_blank_top = cur_level == 0
+                    && cur_heading == "(top)"
+                    && cur_lines.iter().all(|l| l.trim().is_empty());
+                if only_blank_top {
+                    cur_lines.clear();
+                } else {
+                    flush(
+                        &mut sections,
+                        cur_heading,
+                        cur_level,
+                        cur_start,
+                        std::mem::take(&mut cur_lines),
+                    );
+                }
             }
             cur_heading = trimmed[heading_level..].trim().to_string();
             cur_level = heading_level;
@@ -502,6 +520,10 @@ pub fn run_search(
             let substr_hit = doc.raw_lower.contains(q.as_str());
             let file_hit = doc.file_lower.contains(q.as_str());
             let head_hit = doc.heading_lower.contains(q.as_str());
+            let tag_hit = doc
+                .tags_lower
+                .iter()
+                .any(|t| t == q || t.contains(q.as_str()));
 
             let mut fuzzy_tf = 0.0f64;
             if exact_tf == 0.0 && !substr_hit && q.len() >= 4 {
@@ -520,7 +542,7 @@ pub fn run_search(
                 fuzzy_tf
             };
 
-            if eff_tf > 0.0 || file_hit || head_hit {
+            if eff_tf > 0.0 || file_hit || head_hit || tag_hit {
                 matched_terms += 1;
                 let doc_freq = df.get(q).copied().unwrap_or(1) as f64;
                 let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
@@ -535,6 +557,9 @@ pub fn run_search(
                 if file_hit {
                     score += 3.0;
                 }
+                if tag_hit {
+                    score += 4.0;
+                }
             }
         }
 
@@ -546,6 +571,9 @@ pub fn run_search(
         }
         if !phrase.is_empty() && doc.raw_lower.contains(&phrase) {
             score += 4.0;
+        }
+        if doc.is_deprecated {
+            score *= 0.5;
         }
         scored.push((score, idx));
     }

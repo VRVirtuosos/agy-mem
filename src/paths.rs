@@ -417,9 +417,220 @@ pub fn resolve_memory_file(file_arg: &str, workspace: &Path) -> Option<MemoryFil
     try_dir(&g_dir, &g_canon, "global")
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Frontmatter<'a> {
+    /// 0-based line index where the Markdown body starts (0 if no valid YAML frontmatter).
+    pub body_start_idx: usize,
+    pub tags: Vec<String>,
+    pub status: Option<&'a str>,
+    pub updated: Option<&'a str>,
+    pub links: Vec<String>,
+}
+
+fn clean_yaml_scalar(raw: &str) -> &str {
+    let mut t = raw.trim();
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        return t[1..t.len() - 1].trim();
+    }
+    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
+        return t[1..t.len() - 1].trim();
+    }
+    if let Some(pos) = t.find(" #") {
+        t = t[..pos].trim();
+    }
+    t.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ' ' | '\t'))
+}
+
+fn push_unique_tag(tags: &mut Vec<String>, raw: &str) {
+    if tags.len() >= 20 {
+        return;
+    }
+    let clean = clean_yaml_scalar(raw);
+    if clean.len() < 2 || clean.len() > 48 || clean.chars().any(|c| c.is_control()) {
+        return;
+    }
+    let low = clean.to_lowercase();
+    if !tags.iter().any(|t| t == &low) {
+        tags.push(low);
+    }
+}
+
+fn push_unique_md_link(links: &mut Vec<String>, raw: &str) {
+    let clean = clean_yaml_scalar(raw);
+    let target = if let (Some(lp), Some(rp)) = (clean.find("]("), clean.rfind(')')) {
+        if rp > lp + 2 {
+            clean[lp + 2..rp].trim()
+        } else {
+            clean
+        }
+    } else {
+        clean
+    };
+    let clean_t = target
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| matches!(c, '<' | '>' | '`' | '"' | '\''));
+    let base = clean_t
+        .split('#')
+        .next()
+        .unwrap_or(clean_t)
+        .split('?')
+        .next()
+        .unwrap_or(clean_t);
+    if !base.is_empty()
+        && base.to_lowercase().ends_with(".md")
+        && !links.iter().any(|e| e.eq_ignore_ascii_case(base))
+    {
+        links.push(base.to_string());
+    }
+}
+
+/// Zero-regex, zero-crate optional YAML frontmatter parser.
+/// Activates ONLY when line 1 is strictly `---`, a closing `---`/`...` appears within lines 2..=35,
+/// and at least one valid `key: value` line exists inside (immune to horizontal rules).
+pub fn parse_frontmatter(content: &str) -> Frontmatter<'_> {
+    let lines: Vec<&str> = content.lines().take(36).collect();
+    if lines.len() < 3 || lines[0].trim() != "---" {
+        return Frontmatter::default();
+    }
+    let mut close_idx: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate().skip(1) {
+        let t = line.trim();
+        if t == "---" || t == "..." {
+            close_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(end_idx) = close_idx else {
+        return Frontmatter::default();
+    };
+
+    let mut fm = Frontmatter {
+        body_start_idx: end_idx + 1,
+        ..Default::default()
+    };
+    let mut valid_keys = 0usize;
+    let mut active_list_key: &str = "";
+
+    for &raw_line in &lines[1..end_idx] {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            if active_list_key == "tags" {
+                push_unique_tag(&mut fm.tags, item);
+            } else if matches!(active_list_key, "links" | "consumes" | "produces") {
+                push_unique_md_link(&mut fm.links, item);
+            }
+            continue;
+        }
+        let Some(colon) = trimmed.find(':') else {
+            active_list_key = "";
+            continue;
+        };
+        let key_raw = trimmed[..colon].trim();
+        if key_raw.is_empty()
+            || !key_raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            active_list_key = "";
+            continue;
+        }
+        valid_keys += 1;
+        let val_raw = trimmed[colon + 1..].trim();
+        let key_low = key_raw.to_ascii_lowercase();
+        active_list_key = "";
+
+        match key_low.as_str() {
+            "tags" | "keywords" => {
+                if val_raw.is_empty() {
+                    active_list_key = "tags";
+                } else {
+                    let inner = val_raw
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(val_raw);
+                    for part in inner.split([',', ';']) {
+                        push_unique_tag(&mut fm.tags, part);
+                    }
+                }
+            }
+            "status" => {
+                let s = clean_yaml_scalar(val_raw);
+                if !s.is_empty() {
+                    fm.status = Some(s);
+                }
+            }
+            "updated" | "last_updated" | "last-updated" | "verified" => {
+                if fm.updated.is_none() {
+                    if let Some(dt) = extract_iso_date(val_raw) {
+                        fm.updated = Some(dt);
+                    }
+                }
+            }
+            "links" | "consumes" | "produces" => {
+                if val_raw.is_empty() {
+                    active_list_key = if key_low == "consumes" {
+                        "consumes"
+                    } else if key_low == "produces" {
+                        "produces"
+                    } else {
+                        "links"
+                    };
+                } else {
+                    let inner = val_raw
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(val_raw);
+                    for part in inner.split([',', ';']) {
+                        push_unique_md_link(&mut fm.links, part);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if valid_keys == 0 {
+        return Frontmatter::default();
+    }
+    fm
+}
+
+/// Unified frontmatter-aware date extractor shared across SessionStart, check, and reindex.
+pub fn extract_verified_date(content: &str) -> Option<&str> {
+    let fm = parse_frontmatter(content);
+    if let Some(dt) = fm.updated {
+        return Some(dt);
+    }
+    for line in content.lines().skip(fm.body_start_idx).take(25) {
+        let low = line.to_lowercase();
+        if let Some(pos) = low.find("last updated:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "last updated:".len()..]) {
+                return Some(dt);
+            }
+        }
+        if let Some(pos) = low.find("verified:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "verified:".len()..]) {
+                return Some(dt);
+            }
+        }
+        if let Some(pos) = low.find("updated:") {
+            if let Some(dt) = extract_iso_date(&line[pos + "updated:".len()..]) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
 pub fn extract_links_header(content: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in content.lines().take(15) {
+    let fm = parse_frontmatter(content);
+    let mut out = fm.links;
+    for line in content.lines().skip(fm.body_start_idx).take(15) {
         let trimmed = line
             .trim()
             .trim_start_matches(['>', '-', '*', '_'])
@@ -436,24 +647,149 @@ pub fn extract_links_header(content: &str) -> Vec<String> {
             if item.is_empty() {
                 continue;
             }
-            let target = if let (Some(lp), Some(rp)) = (item.find("]("), item.rfind(')')) {
-                if rp > lp + 2 {
-                    &item[lp + 2..rp]
-                } else {
-                    item
-                }
-            } else {
-                item
-            };
-            let clean = target.trim().trim_matches(|c| matches!(c, '`' | '"' | '\''));
-            if !clean.is_empty()
-                && clean.to_lowercase().ends_with(".md")
-                && !out
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(clean))
-            {
-                out.push(clean.to_string());
+            push_unique_md_link(&mut out, item);
+        }
+    }
+    out
+}
+
+/// Zero-regex O(n) Markdown relative link extractor (skips YAML frontmatter, fenced code blocks,
+/// single/multi inline backticks, image embeds `![...](...)`, external URIs, and pure `#anchors`).
+/// Strips optional link titles, `<angle>` wrappers, `#fragment`, and `?query`, and deduplicates.
+pub fn extract_md_links(content: &str) -> Vec<String> {
+    let fm = parse_frontmatter(content);
+    let mut out: Vec<String> = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for line in content.lines().skip(fm.body_start_idx) {
+        let trimmed = line.trim_start();
+        if let Some((fc, flen)) = active_fence {
+            let cnt = trimmed.chars().take_while(|&c| c == fc).count();
+            if cnt >= flen && trimmed[cnt * fc.len_utf8()..].trim().is_empty() {
+                active_fence = None;
             }
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next() {
+            if first == '`' || first == '~' {
+                let cnt = trimmed.chars().take_while(|&c| c == first).count();
+                if cnt >= 3 {
+                    active_fence = Some((first, cnt));
+                    continue;
+                }
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_code_ticks = 0usize;
+
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let mut cnt = 0usize;
+                while i + cnt < bytes.len() && bytes[i + cnt] == b'`' {
+                    cnt += 1;
+                }
+                if in_code_ticks == 0 {
+                    in_code_ticks = cnt;
+                } else if cnt == in_code_ticks {
+                    in_code_ticks = 0;
+                }
+                i += cnt;
+                continue;
+            }
+            if in_code_ticks > 0 {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'[' {
+                let is_image = i > 0 && bytes[i - 1] == b'!';
+                let mut j = i + 1;
+                let mut label_ticks = 0usize;
+                let mut found_rb = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let mut c = 0;
+                        while j + c < bytes.len() && bytes[j + c] == b'`' {
+                            c += 1;
+                        }
+                        if label_ticks == 0 {
+                            label_ticks = c;
+                        } else if c == label_ticks {
+                            label_ticks = 0;
+                        }
+                        j += c;
+                        continue;
+                    }
+                    if label_ticks == 0 {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b']' {
+                            found_rb = Some(j);
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if let Some(rb) = found_rb {
+                    if rb + 1 < bytes.len() && bytes[rb + 1] == b'(' {
+                        let mut k = rb + 2;
+                        let mut pdepth = 1usize;
+                        while k < bytes.len() && pdepth > 0 {
+                            if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                                k += 2;
+                                continue;
+                            }
+                            if bytes[k] == b'(' {
+                                pdepth += 1;
+                            } else if bytes[k] == b')' {
+                                pdepth -= 1;
+                                if pdepth == 0 {
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        if pdepth == 0 && !is_image {
+                            let raw_dest = line[rb + 2..k].trim();
+                            let dest = if let Some(rest) = raw_dest.strip_prefix('<') {
+                                rest.split('>').next().unwrap_or("").trim()
+                            } else {
+                                raw_dest.split_whitespace().next().unwrap_or("")
+                            };
+                            let dest_low = dest.to_ascii_lowercase();
+                            let is_external = dest.is_empty()
+                                || dest.starts_with('#')
+                                || dest_low.contains("://")
+                                || dest_low.starts_with("mailto:");
+                            if !is_external {
+                                let base = dest
+                                    .split('#')
+                                    .next()
+                                    .unwrap_or(dest)
+                                    .split('?')
+                                    .next()
+                                    .unwrap_or(dest)
+                                    .trim();
+                                if !base.is_empty()
+                                    && !out.iter().any(|e| e.eq_ignore_ascii_case(base))
+                                {
+                                    out.push(base.to_string());
+                                }
+                            }
+                        }
+                        i = (k + 1).min(bytes.len());
+                        continue;
+                    }
+                }
+            }
+            i += 1;
         }
     }
     out

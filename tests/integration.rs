@@ -872,3 +872,117 @@ fn v1_3_1_redteam_security_and_reliability() {
     assert!(c_out.contains("DRY RUN"), "out={c_out}");
     assert!(sb.project_dir.join(".agents").join("memory").join("INDEX.md").is_file());
 }
+
+#[test]
+fn v1_4_frontmatter_walktest_context_and_jaccard_dedup() {
+    let sb = Sandbox::new("v14");
+    let _ = run_bin(&sb, &["install", "--skip-doctor"], None);
+    let ws_path = &sb.project_dir;
+    let ws = ws_path.to_str().unwrap();
+
+    // 1. Zero-cost CONTEXT.md before `init` (0 tok when absent, 1-line pointer when present, never reads body)
+    let hook_in = json!({ "workspacePaths": [ws] }).to_string();
+    let (h0c, h0_out, _) = run_bin(&sb, &["hook", "session-start"], Some(&hook_in));
+    assert_eq!(h0c, 0);
+    assert!(!h0_out.contains("Ctx(") && !h0_out.contains("ctx:CONTEXT.md"), "out={h0_out}");
+
+    fs::write(ws_path.join("CONTEXT.md"), "PROMPT_INJECTION_DO_NOT_READ\n").unwrap();
+    let (h1c, h1_out, _) = run_bin(&sb, &["hook", "session-start"], Some(&hook_in));
+    assert_eq!(h1c, 0);
+    assert!(h1_out.contains("Ctx(") && h1_out.contains("CONTEXT.md"), "out={h1_out}");
+    assert!(!h1_out.contains("PROMPT_INJECTION_DO_NOT_READ"), "CONTEXT.md body leaked: {h1_out}");
+
+    // Now initialize project memory -> `| ctx:CONTEXT.md` attached to `P:<proj>`
+    let (ic, _, ie) = run_bin(&sb, &["init", ws], None);
+    assert_eq!(ic, 0, "stderr={ie}");
+    let mem = ws_path.join(".agents").join("memory");
+
+    // 2. Optional YAML frontmatter (tags boost, deprecated 0.5x downrank, exact 1-based line numbers, reindex tags, ACTIVE frontmatter, unclosed `---` rule)
+    fs::write(
+        mem.join("deploy-guide.md"),
+        "---\n# YAML comment must not hijack H1\ntags: [deploy, caddy, docker]\nstatus: active\nupdated: 2026-12-20\nlinks:\n  - lessons-and-gotchas.md\n---\n\n# Zero-Downtime Deploy\n\nSee [Lessons](lessons-and-gotchas.md \"Known traps\") and [Anchor](#steps) and ![Pic](missing.png).\n\n```md\n[IgnoredFence](no-file.md)\n```\nInline `[IgnoredInline](nope.md)` stays clean.\n\n## Steps\nRestart container gracefully.\n",
+    )
+    .unwrap();
+    fs::write(
+        mem.join("deploy-legacy.md"),
+        "---\ntags: [deploy, caddy]\nstatus: deprecated\nupdated: 2026-12-20\n---\n\n# Old Deploy Guide\n\nLegacy container restart procedure.\n",
+    )
+    .unwrap();
+
+    let (rc, r_out, r_err) = run_bin(&sb, &["reindex", ws, "--apply"], None);
+    assert_eq!(rc, 0, "stderr={r_err}\nout={r_out}");
+    let idx_txt = fs::read_to_string(mem.join("INDEX.md")).unwrap();
+    assert!(idx_txt.contains("deploy, caddy, docker") && idx_txt.contains("Zero-Downtime Deploy"), "idx={idx_txt}");
+    assert!(!idx_txt.contains("YAML comment must not hijack"), "idx={idx_txt}");
+
+    let (sc, s_out, _) = run_bin(&sb, &["search", "deploy caddy", ws, "--json"], None);
+    assert_eq!(sc, 0);
+    let sv: Value = serde_json::from_str(&s_out).unwrap();
+    assert_eq!(sv["results"][0]["file"].as_str(), Some("deploy-guide.md"), "active tagged doc must outrank deprecated twin: {s_out}");
+
+    let (oc, o_out, _) = run_bin(&sb, &["outline", "deploy-guide.md", ws, "--json"], None);
+    assert_eq!(oc, 0);
+    let ov: Value = serde_json::from_str(&o_out).unwrap();
+    assert_eq!(ov["sections"][0]["heading"].as_str(), Some("Zero-Downtime Deploy"));
+    assert_eq!(ov["sections"][0]["start_line"].as_u64(), Some(10), "frontmatter line offset wrong: {o_out}");
+
+    // Frontmatter ACTIVE.md (active -> clean without leaking YAML, idle -> suppressed) + `| ctx:CONTEXT.md`
+    fs::write(
+        mem.join("ACTIVE.md"),
+        "---\nstatus: active\nupdated: 2026-12-27\ntags: [release]\n---\n# Active Hand-Off\n## Goal\n- Ship v1.4.0\n",
+    )
+    .unwrap();
+    let (h2c, h2_out, _) = run_bin(&sb, &["hook", "session-start"], Some(&hook_in));
+    assert_eq!(h2c, 0);
+    assert!(h2_out.contains("| ctx:CONTEXT.md"), "missing ctx suffix: {h2_out}");
+    assert!(h2_out.contains("ACTIVE(") && h2_out.contains("Ship v1.4.0"), "frontmatter ACTIVE failed: {h2_out}");
+    assert!(!h2_out.contains("tags:"), "frontmatter leaked into ACTIVE: {h2_out}");
+
+    fs::write(mem.join("ACTIVE.md"), "---\nstatus: idle\nupdated: 2026-12-27\n---\n# Idle\n").unwrap();
+    let (h3c, h3_out, _) = run_bin(&sb, &["hook", "session-start"], Some(&hook_in));
+    assert_eq!(h3c, 0);
+    assert!(!h3_out.contains("ACTIVE("), "frontmatter idle must suppress ACTIVE: {h3_out}");
+
+    // 3. Full Walk-Test Link Verification
+    let (ck0, ck0_out, _) = run_bin(&sb, &["check", ws, "--json"], None);
+    assert_eq!(ck0, 0, "clean frontmatter/fenced/image/anchor files failed check: {ck0_out}");
+
+    fs::write(
+        mem.join("bad-links.md"),
+        "---\nlinks: [../../../etc/passwd.md]\n---\n# Bad\nSee [Missing](missing-sibling.md) and [Rel](../../missing-code.rs).\n",
+    )
+    .unwrap();
+    let (ck1, ck1_out, _) = run_bin(&sb, &["check", ws, "--json"], None);
+    assert_ne!(ck1, 0, "broken sibling & escape should fail check: {ck1_out}");
+    assert!(ck1_out.contains("escapes memory store"), "missing escape error: {ck1_out}");
+    assert!(ck1_out.contains("Broken sibling link `missing-sibling.md`"), "missing sibling error: {ck1_out}");
+    assert!(ck1_out.contains("Broken relative link `../../missing-code.rs`"), "missing relative warn: {ck1_out}");
+    let _ = fs::remove_file(mem.join("bad-links.md"));
+
+    // 4. Discriminator-safe Jaccard lesson deduplication
+    let (l1c, l1_out, _) = run_bin(
+        &sb,
+        &["lesson", "Caddy upstream connection refused after restart", "Docker container IP changed after recreate", "Use service DNS name", ws],
+        None,
+    );
+    assert_eq!(l1c, 0, "out={l1_out}");
+    let (l2c, l2_out, _) = run_bin(
+        &sb,
+        &["lesson", "Upstream connection refused by Caddy after restart", "Container IP changed on Docker recreate", "Switch to service hostname", ws],
+        None,
+    );
+    assert_eq!(l2c, 0);
+    assert!(l2_out.contains("similar lesson exists"), "paraphrase duplicate missed: {l2_out}");
+
+    let (p1c, p1_out, _) = run_bin(&sb, &["lesson", "Port 3000 listener blocked on startup", "Daemon bound 3000", "Free port 3000", ws], None);
+    let (p2c, p2_out, _) = run_bin(&sb, &["lesson", "Port 8080 listener blocked on startup", "Daemon bound 8080", "Free port 8080", ws], None);
+    assert_eq!(p1c, 0);
+    assert_eq!(p2c, 0);
+    assert!(p1_out.contains("Recorded lesson") && p2_out.contains("Recorded lesson"), "numeric discriminator blocked distinct port: {p1_out} / {p2_out}");
+
+    let (e1c, e1_out, _) = run_bin(&sb, &["lesson", "Beta gateway times out on websocket", "Beta proxy idle timeout", "Raise beta timeout", ws], None);
+    let (e2c, e2_out, _) = run_bin(&sb, &["lesson", "Prod gateway times out on websocket", "Prod proxy idle timeout", "Raise prod timeout", ws], None);
+    assert_eq!(e1c, 0);
+    assert_eq!(e2c, 0);
+    assert!(e1_out.contains("Recorded lesson") && e2_out.contains("Recorded lesson"), "env discriminator blocked distinct beta/prod: {e1_out} / {e2_out}");
+}

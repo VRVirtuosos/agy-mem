@@ -1,7 +1,8 @@
 use crate::check::LIMIT_TOPIC;
 use crate::config::Config;
 use crate::paths::{
-    days_since_iso, extract_iso_date, find_project_memory_dir, global_memory_dir, read_clean,
+    days_since_iso, extract_iso_date, extract_verified_date, find_project_memory_dir,
+    global_memory_dir, parse_frontmatter, read_clean,
 };
 use crate::secrets::{detect_secrets, is_memory_path};
 use crate::stats::{record_event, StatEvent};
@@ -25,27 +26,22 @@ fn read_stdin_safe(timeout_ms: u64) -> String {
         .unwrap_or_default()
 }
 
-/// Zero-regex scan for `Last updated: YYYY-MM-DD` or `Verified: YYYY-MM-DD`.
-fn extract_verified_date(content: &str) -> Option<&str> {
-    for line in content.lines().take(25) {
-        let low = line.to_lowercase();
-        if let Some(pos) = low.find("last updated:") {
-            if let Some(dt) = extract_iso_date(&line[pos + "last updated:".len()..]) {
-                return Some(dt);
-            }
-        }
-        if let Some(pos) = low.find("verified:") {
-            if let Some(dt) = extract_iso_date(&line[pos + "verified:".len()..]) {
-                return Some(dt);
-            }
+/// Zero-regex check for `Status: IDLE` (or YAML frontmatter `status: idle`) in ACTIVE.md.
+pub fn is_active_idle(text: &str) -> bool {
+    let fm = parse_frontmatter(text);
+    if let Some(st) = fm.status {
+        let tok = st
+            .trim()
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !tok.is_empty() {
+            return tok == "idle";
         }
     }
-    None
-}
-
-/// Zero-regex check for `Status: IDLE` in ACTIVE.md.
-fn is_active_idle(text: &str) -> bool {
-    for line in text.lines().take(12) {
+    for line in text.lines().skip(fm.body_start_idx).take(12) {
         let trimmed = line.trim();
         let low = trimmed.to_lowercase();
         if let Some(rest) = low.strip_prefix("status:") {
@@ -62,9 +58,13 @@ fn is_active_idle(text: &str) -> bool {
     false
 }
 
-/// Zero-regex scan for `Updated: YYYY-MM-DD` in ACTIVE.md.
+/// Zero-regex scan for `Updated: YYYY-MM-DD` (or frontmatter `updated:`) in ACTIVE.md.
 fn extract_active_updated(text: &str) -> Option<&str> {
-    for line in text.lines().take(12) {
+    let fm = parse_frontmatter(text);
+    if let Some(dt) = fm.updated {
+        return Some(dt);
+    }
+    for line in text.lines().skip(fm.body_start_idx).take(12) {
         let trimmed = line.trim();
         let low = trimmed.to_lowercase();
         if let Some(rest) = low.strip_prefix("updated:") {
@@ -75,6 +75,12 @@ fn extract_active_updated(text: &str) -> Option<&str> {
         }
     }
     None
+}
+
+fn is_regular_non_symlink_file(p: &Path) -> bool {
+    fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
 }
 
 fn quick_health_scan(
@@ -239,12 +245,18 @@ fn format_active_markdown(active_text: &str, proj_name: &str, stale_active_days:
     if trimmed.is_empty() || is_active_idle(trimmed) {
         return None;
     }
+    let fm = parse_frontmatter(trimmed);
     let stale_tag = extract_active_updated(trimmed)
         .and_then(days_since_iso)
         .filter(|&age| age > stale_active_days)
         .map(|age| format!(" [STALE HAND-OFF: {age}d old — confirm with user before resuming]"))
         .unwrap_or_default();
-    let clipped: String = trimmed.lines().take(40).collect::<Vec<_>>().join("\n");
+    let clipped: String = trimmed
+        .lines()
+        .skip(fm.body_start_idx)
+        .take(40)
+        .collect::<Vec<_>>()
+        .join("\n");
     Some(format!("### Active Hand-Off ({proj_name}){stale_tag}\n{clipped}"))
 }
 
@@ -253,6 +265,7 @@ fn format_active_compact(active_text: &str, proj_name: &str, stale_active_days: 
     if trimmed.is_empty() || is_active_idle(trimmed) {
         return None;
     }
+    let fm = parse_frontmatter(trimmed);
     let updated = extract_active_updated(trimmed);
     let stale_tag = updated
         .and_then(days_since_iso)
@@ -266,7 +279,7 @@ fn format_active_compact(active_text: &str, proj_name: &str, stale_active_days: 
     let mut fallback_lines: Vec<String> = Vec::new();
     let mut cur_section = "";
 
-    for line in trimmed.lines() {
+    for line in trimmed.lines().skip(fm.body_start_idx) {
         let t = line.trim();
         if t.is_empty() || t.starts_with("# ") {
             continue;
@@ -396,17 +409,30 @@ pub fn build_session_start_message(
     }
 
     let mut seen_mem_dirs: HashSet<String> = HashSet::new();
+    let mut seen_ctx_roots: HashSet<String> = HashSet::new();
     for root in workspace_roots {
+        let has_root_ctx = is_regular_non_symlink_file(&root.join("CONTEXT.md"));
         let Some(mem_dir) = find_project_memory_dir(root, true) else {
+            if has_root_ctx {
+                let rkey = root.to_string_lossy().to_lowercase();
+                if seen_ctx_roots.insert(rkey) {
+                    let pname = root
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "workspace".into());
+                    sections.push(format!("Ctx({pname}): CONTEXT.md"));
+                }
+            }
             continue;
         };
         let key = mem_dir.to_string_lossy().to_lowercase();
         if !seen_mem_dirs.insert(key) {
             continue;
         }
-        let proj_name = mem_dir
-            .parent()
-            .and_then(|p| p.parent())
+        let proj_root = mem_dir.parent().and_then(|p| p.parent());
+        let proj_has_ctx = has_root_ctx
+            || proj_root.is_some_and(|pr| is_regular_non_symlink_file(&pr.join("CONTEXT.md")));
+        let proj_name = proj_root
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "workspace".into());
@@ -414,16 +440,21 @@ pub fn build_session_start_message(
         if let Some(proj_idx) = read_clean(&mem_dir.join("INDEX.md")) {
             let p_trimmed = proj_idx.trim();
             if !p_trimmed.is_empty() {
+                let ctx_suffix = if proj_has_ctx {
+                    " | ctx:CONTEXT.md"
+                } else {
+                    ""
+                };
                 if compact {
                     let rows = compress_index_md(p_trimmed);
                     sections.push(format!(
-                        "P:{proj_name}({}):\n{}",
+                        "P:{proj_name}({}){ctx_suffix}:\n{}",
                         mem_dir.display(),
                         rows.join("\n")
                     ));
                 } else {
                     sections.push(format!(
-                        "### Project Memory Index: {proj_name} ({})\n{p_trimmed}",
+                        "### Project Memory Index: {proj_name} ({}){ctx_suffix}\n{p_trimmed}",
                         mem_dir.display()
                     ));
                 }

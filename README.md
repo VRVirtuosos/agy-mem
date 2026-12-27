@@ -22,8 +22,8 @@ Optional high-speed Rust companion to [`antigravity-memory-layer`](https://githu
 | **`SessionStart` Token Footprint** | Raw Markdown tables (~700 est. tok) | **Compact Wire Format (~210 est. tok, −70%)** |
 | **Warm Batch Execution** | Shell / PowerShell spawns | **Optional warm `memory_ops` MCP tool** (1–10 ops/call, zero PowerShell, or `--no-mcp` for 0 B schema) |
 | **`PreToolUse` Secret Guard** | Per-rule JS regex loop (~60–90 ms) | **Single-pass Rust `RegexSet` (~2–6 ms)** |
-| **Search & Targeted Reads** | Keyword scorer | **Okapi BM25 + fuzzy search**, `outline`, `read --section`, bounded `context` |
-| **Maintenance & Safety** | Manual Markdown edits | **1-command `lesson`, `handoff`, `archive`**, lock-safe Windows upgrades & **2-second `rollback`** |
+| **Search & Targeted Reads** | Keyword scorer | **Okapi BM25 + fuzzy search** (with optional YAML frontmatter `tags` boost & `deprecated` downrank), `outline`, `read --section`, bounded `context` |
+| **Maintenance & Safety** | Manual Markdown edits | **1-command `lesson` (Jaccard paraphrase dedup), `handoff`, `archive`, `reindex`**, full zero-regex walk-test link verification, zero-cost `CONTEXT.md` awareness, lock-safe Windows upgrades & **2-second `rollback`** |
 | **Token & Time Visibility** | — | **Live `agy-mem stats` / `savings` + cumulative `stats.jsonl` ledger** |
 | **Strict Plugin Validation** | Basic manifest | **Zero-hint `agy plugin validate --strict`** (embedded SVG logo + full metadata) |
 

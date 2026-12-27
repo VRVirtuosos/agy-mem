@@ -1,10 +1,11 @@
 use crate::paths::{
-    atomic_write_str, days_since_iso, extract_iso_date, find_project_memory_dir, list_md_files,
-    read_clean, today_iso,
+    atomic_write_str, days_since_iso, extract_iso_date, extract_verified_date,
+    find_project_memory_dir, list_md_files, parse_frontmatter, read_clean, today_iso,
 };
 use crate::secrets::detect_secrets;
 use crate::stats::{record_event, StatEvent};
 use crate::templates;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,7 @@ fn require_project_mem_dir(workspace: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-fn normalize_symptom(s: &str) -> String {
+pub(crate) fn normalize_symptom(s: &str) -> String {
     s.trim()
         .to_lowercase()
         .split_whitespace()
@@ -27,20 +28,145 @@ fn normalize_symptom(s: &str) -> String {
         .join(" ")
 }
 
-fn has_duplicate_symptom(content: &str, symptom_norm: &str) -> bool {
-    for line in content.lines() {
-        let t = line.trim();
-        if let Some(start) = t.find("**") {
-            let rest = &t[start + 2..];
-            if let Some(end) = rest.find("**") {
-                let existing = normalize_symptom(&rest[..end]);
-                if existing == symptom_norm {
-                    return true;
-                }
-            }
+const LESSON_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "that", "this", "when", "into", "only", "after",
+    "before", "while", "where", "have", "has", "not", "are", "was", "were", "can", "will",
+    "should", "always", "never", "use", "using", "used", "via", "causes", "cause", "fix",
+    "fixed", "error", "bug", "issue", "fail", "fails", "failed", "instead", "make", "sure",
+    "must", "need", "needs", "check", "file", "files", "returns", "return", "returned",
+];
+
+fn lesson_meaningful_tokens(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .filter(|t| t.len() >= 3 && !LESSON_STOPWORDS.contains(t))
+        .map(String::from)
+        .collect()
+}
+
+fn lesson_numeric_tokens(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty() && t.bytes().any(|b| b.is_ascii_digit()))
+        .map(String::from)
+        .collect()
+}
+
+fn normalize_discriminator(tok: &str) -> &str {
+    match tok {
+        "production" => "prod",
+        "darwin" => "macos",
+        _ => tok,
+    }
+}
+
+fn has_conflicting_discriminators(a: &str, b: &str) -> bool {
+    let nums_a = lesson_numeric_tokens(a);
+    let nums_b = lesson_numeric_tokens(b);
+    if (!nums_a.is_empty() || !nums_b.is_empty()) && nums_a != nums_b {
+        return true;
+    }
+
+    let low_a: HashSet<String> = a
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let low_b: HashSet<String> = b
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+
+    const GROUPS: &[&[&str]] = &[
+        &["beta", "prod", "production", "staging"],
+        &["windows", "linux", "macos", "darwin", "unix"],
+        &["primary", "replica", "standby"],
+        &["client", "server"],
+        &["lsl", "slua", "luau"],
+    ];
+
+    for group in GROUPS {
+        let ga: HashSet<&str> = group
+            .iter()
+            .filter(|&&k| low_a.contains(k))
+            .map(|&k| normalize_discriminator(k))
+            .collect();
+        let gb: HashSet<&str> = group
+            .iter()
+            .filter(|&&k| low_b.contains(k))
+            .map(|&k| normalize_discriminator(k))
+            .collect();
+        if !ga.is_empty() && !gb.is_empty() && ga != gb {
+            return true;
         }
     }
     false
+}
+
+pub(crate) fn jaccard_similar(a: &str, b: &str, min_jaccard: f64, min_shared: usize) -> bool {
+    if has_conflicting_discriminators(a, b) {
+        return false;
+    }
+    let ta = lesson_meaningful_tokens(a);
+    let tb = lesson_meaningful_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let shared = ta.intersection(&tb).count();
+    if shared < min_shared {
+        return false;
+    }
+    let union = ta.len() + tb.len() - shared;
+    if union == 0 {
+        return false;
+    }
+    (shared as f64 / union as f64) >= min_jaccard
+}
+
+pub(crate) fn parse_lesson_bullet(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    let start = t.find("**")?;
+    let rest = &t[start + 2..];
+    let end = rest.find("**")?;
+    let sym = rest[..end].trim().to_string();
+    if sym.is_empty() {
+        return None;
+    }
+    let after = rest[end + 2..].trim();
+    let after_arrow = after
+        .strip_prefix("->")
+        .or_else(|| after.strip_prefix('→'))
+        .unwrap_or(after)
+        .trim();
+    let cause = after_arrow
+        .split("->")
+        .next()
+        .unwrap_or(after_arrow)
+        .split('→')
+        .next()
+        .unwrap_or(after_arrow)
+        .trim()
+        .to_string();
+    Some((sym, cause))
+}
+
+fn find_similar_lesson(existing: &str, sym: &str, cause: &str) -> Option<(String, bool)> {
+    let sym_norm = normalize_symptom(sym);
+    let cand_combined = format!("{sym} {cause}");
+    for line in existing.lines() {
+        let Some((ex_sym, ex_cause)) = parse_lesson_bullet(line) else {
+            continue;
+        };
+        if normalize_symptom(&ex_sym) == sym_norm {
+            return Some((ex_sym, true));
+        }
+        let ex_combined = format!("{ex_sym} {ex_cause}");
+        if jaccard_similar(&ex_combined, &cand_combined, 0.75, 3) {
+            return Some((ex_sym, false));
+        }
+    }
+    None
 }
 
 fn refresh_last_updated(content: &str, today: &str) -> String {
@@ -49,7 +175,13 @@ fn refresh_last_updated(content: &str, today: &str) -> String {
         .lines()
         .map(|line| {
             let low = line.to_lowercase();
-            if !updated && low.contains("last updated:") {
+            let trim_low = low.trim_start();
+            if !updated
+                && (low.contains("last updated:")
+                    || trim_low.starts_with("updated:")
+                    || trim_low.starts_with("last_updated:")
+                    || trim_low.starts_with("last-updated:"))
+            {
                 if let Some(old_dt) = extract_iso_date(line) {
                     updated = true;
                     return line.replacen(old_dt, today, 1);
@@ -97,9 +229,13 @@ pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Re
 
     let existing =
         read_clean(&target).unwrap_or_else(|| templates::project_lessons_md(&proj_name, &today));
-    let sym_norm = normalize_symptom(sym);
-    if has_duplicate_symptom(&existing, &sym_norm) {
-        return Ok(format!("Already recorded (duplicate symptom): **{sym}**"));
+    if let Some((matched_sym, exact)) = find_similar_lesson(&existing, sym, cau) {
+        if exact {
+            return Ok(format!("Already recorded (duplicate symptom): **{sym}**"));
+        }
+        return Ok(format!(
+            "Already recorded (similar lesson exists: **{matched_sym}**): **{sym}**"
+        ));
     }
 
     let mut next_body = refresh_last_updated(&existing, &today);
@@ -342,42 +478,32 @@ pub fn cmd_archive(
     Ok(out_lines.join("\n"))
 }
 
-fn extract_topic_updated_date(content: &str) -> Option<&str> {
-    for line in content.lines().take(25) {
-        let low = line.to_lowercase();
-        if let Some(pos) = low.find("last updated:") {
-            if let Some(dt) = extract_iso_date(&line[pos + "last updated:".len()..]) {
-                return Some(dt);
-            }
-        }
-        if let Some(pos) = low.find("verified:") {
-            if let Some(dt) = extract_iso_date(&line[pos + "verified:".len()..]) {
-                return Some(dt);
-            }
-        }
-    }
-    None
-}
-
 fn derive_topic_meta(file_name: &str, content: &str) -> (String, String, String) {
+    let fm = parse_frontmatter(content);
     let mut title = String::new();
-    let mut headings: Vec<String> = Vec::new();
-    for line in content.lines() {
+    let mut headings: Vec<String> = fm.tags.into_iter().take(5).collect();
+    let had_fm_tags = !headings.is_empty();
+    for line in content.lines().skip(fm.body_start_idx) {
         let t = line.trim();
         if let Some(h1) = t.strip_prefix("# ") {
             if title.is_empty() {
                 title = h1.trim().chars().take(65).collect();
             }
-        } else if let Some(h2) = t.strip_prefix("## ") {
-            let clean: String = h2
-                .trim()
-                .to_lowercase()
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
-                .collect();
-            for tok in clean.split_whitespace().take(2) {
-                if tok.len() >= 3 && !headings.contains(&tok.to_string()) && headings.len() < 5 {
-                    headings.push(tok.to_string());
+        } else if !had_fm_tags {
+            if let Some(h2) = t.strip_prefix("## ") {
+                let clean: String = h2
+                    .trim()
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
+                    .collect();
+                for tok in clean.split_whitespace().take(2) {
+                    if tok.len() >= 3
+                        && !headings.contains(&tok.to_string())
+                        && headings.len() < 5
+                    {
+                        headings.push(tok.to_string());
+                    }
                 }
             }
         }
@@ -392,7 +518,7 @@ fn derive_topic_meta(file_name: &str, content: &str) -> (String, String, String)
             }
         }
     }
-    let dt = extract_topic_updated_date(content)
+    let dt = extract_verified_date(content)
         .map(String::from)
         .unwrap_or_else(today_iso);
     let safe_kw = headings.join(", ").replace('|', "/");
@@ -434,7 +560,7 @@ pub fn cmd_reindex(workspace: &Path, dry_run: bool) -> Result<String, String> {
     let mut topic_dates: HashMap<String, String> = HashMap::new();
     for tf in &topic_files {
         if let Some(txt) = read_clean(&mem_dir.join(tf)) {
-            if let Some(dt) = extract_topic_updated_date(&txt) {
+            if let Some(dt) = extract_verified_date(&txt) {
                 topic_dates.insert(tf.to_lowercase(), dt.to_string());
             }
         }
