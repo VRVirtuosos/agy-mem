@@ -1,6 +1,7 @@
 use crate::paths::{
-    atomic_write_str, days_since_iso, display_path, extract_iso_date, extract_verified_date,
-    find_project_memory_dir, list_md_files, parse_frontmatter, read_clean, today_iso,
+    atomic_write_str, canonicalize_nearest, days_since_iso, display_path, extract_iso_date,
+    extract_verified_date, find_project_memory_dir, list_md_files, parse_frontmatter,
+    path_is_inside, read_clean, strip_win_verbatim, today_iso,
 };
 use crate::secrets::detect_secrets;
 use crate::stats::{record_event, StatEvent};
@@ -200,10 +201,14 @@ fn refresh_last_updated(content: &str, today: &str) -> String {
     joined
 }
 
+fn collapse_single_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Result<String, String> {
-    let sym = symptom.trim();
-    let cau = cause.trim();
-    let fx = fix.trim();
+    let sym = collapse_single_line(symptom);
+    let cau = collapse_single_line(cause);
+    let fx = collapse_single_line(fix);
     if sym.is_empty() || cau.is_empty() || fx.is_empty() {
         return Err("Usage: agy-mem lesson \"<symptom>\" \"<root cause>\" \"<fix>\" [workspace]".into());
     }
@@ -232,7 +237,7 @@ pub fn cmd_lesson(symptom: &str, cause: &str, fix: &str, workspace: &Path) -> Re
 
     let existing =
         read_clean(&target).unwrap_or_else(|| templates::project_lessons_md(&proj_name, &today));
-    if let Some((matched_sym, exact)) = find_similar_lesson(&existing, sym, cau) {
+    if let Some((matched_sym, exact)) = find_similar_lesson(&existing, &sym, &cau) {
         if exact {
             return Ok(format!("Already recorded (duplicate symptom): **{sym}**"));
         }
@@ -291,7 +296,7 @@ pub fn cmd_handoff(
             format!("Updated: {today}"),
             String::new(),
         ];
-        if let Some(g) = goal.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(g) = goal.map(collapse_single_line).filter(|s| !s.is_empty()) {
             lines.push("## Goal".to_string());
             lines.push(format!("- {g}"));
             lines.push(String::new());
@@ -299,14 +304,14 @@ pub fn cmd_handoff(
         if !next_items.is_empty() {
             lines.push("## Next".to_string());
             for item in next_items.iter().take(6) {
-                let t = item.trim();
+                let t = collapse_single_line(item);
                 if !t.is_empty() {
                     lines.push(format!("- {t}"));
                 }
             }
             lines.push(String::new());
         }
-        if let Some(b) = blockers.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(b) = blockers.map(collapse_single_line).filter(|s| !s.is_empty()) {
             lines.push("## Blockers".to_string());
             lines.push(format!("- {b}"));
             lines.push(String::new());
@@ -379,20 +384,59 @@ pub fn cmd_archive(
             .collect()
     } else {
         let raw = target_file.unwrap().trim();
-        let name = if raw.to_lowercase().ends_with(".md") {
+        if raw.is_empty() {
+            return Err("Archive target filename cannot be empty.".into());
+        }
+        let mem_canon = canonicalize_nearest(&mem_dir);
+        let name_cand = if raw.to_lowercase().ends_with(".md") {
             raw.to_string()
         } else {
             format!("{raw}.md")
         };
-        let path = mem_dir.join(&name);
-        if !path.is_file() {
-            return Err(format!("Memory file not found: {}", path.display()));
+        let raw_p = PathBuf::from(&name_cand);
+        let candidate_path = if raw_p.is_absolute() {
+            raw_p
+        } else if name_cand.contains('/') || name_cand.contains('\\') {
+            workspace.join(&raw_p)
+        } else {
+            mem_dir.join(&name_cand)
+        };
+        let path_canon = canonicalize_nearest(&candidate_path);
+        if !path_is_inside(&path_canon, &mem_canon) {
+            return Err(format!(
+                "Archive target `{raw}` resolves outside project memory store ({})",
+                display_path(&mem_dir)
+            ));
         }
-        vec![(name, path)]
+        let rel = path_canon
+            .strip_prefix(&mem_canon)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if rel.is_empty()
+            || rel.contains('/')
+            || rel.eq_ignore_ascii_case("INDEX.md")
+            || rel.eq_ignore_ascii_case("ACTIVE.md")
+        {
+            return Err(format!(
+                "Refused to archive protected or nested memory file `{rel}` (only top-level topic `.md` files may be archived)."
+            ));
+        }
+        if !path_canon.is_file() {
+            return Err(format!("Memory file not found: {}", display_path(&path_canon)));
+        }
+        vec![(rel, strip_win_verbatim(&path_canon))]
     };
 
     let today = today_iso();
     let archive_dir = mem_dir.join("archive");
+    let mem_canon_check = canonicalize_nearest(&mem_dir);
+    if !path_is_inside(&canonicalize_nearest(&archive_dir), &mem_canon_check) {
+        return Err(format!(
+            "Refused to archive: `{}` resolves outside project memory store",
+            display_path(&archive_dir)
+        ));
+    }
     let mut total_moved = 0usize;
     let mut out_lines = Vec::new();
 

@@ -1,4 +1,4 @@
-use crate::paths::normalize_slashes_lower;
+use crate::paths::{canonicalize_nearest, normalize_slashes_lower};
 use regex::{Regex, RegexSet};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -97,7 +97,7 @@ pub fn detect_secrets(text: &str) -> Vec<SecretHit> {
         }
         let res = secret_regexes();
         for rule_idx in matches.iter() {
-            if let Some(m) = res[rule_idx].find(line) {
+            for m in res[rule_idx].find_iter(line) {
                 let matched = m.as_str();
                 let token = matched
                     .split([':', '=', ' ', '\t'])
@@ -111,6 +111,7 @@ pub fn detect_secrets(text: &str) -> Vec<SecretHit> {
                     label: SECRET_DEFS[rule_idx].0,
                     line: idx + 1,
                 });
+                break;
             }
         }
     }
@@ -121,28 +122,35 @@ pub fn is_memory_path(raw_path: &str, cwd: &str) -> bool {
     if raw_path.trim().is_empty() {
         return false;
     }
-    let p = Path::new(raw_path);
+    let p = Path::new(raw_path.trim());
     let resolved: PathBuf = if p.is_absolute() || cwd.trim().is_empty() {
         p.to_path_buf()
     } else {
         Path::new(cwd).join(p)
     };
-    let norm = normalize_slashes_lower(&resolved.to_string_lossy());
+    let canon = canonicalize_nearest(&resolved);
+    let norm = normalize_slashes_lower(&canon.to_string_lossy());
+    let raw_norm = normalize_slashes_lower(&resolved.to_string_lossy());
     if let Ok(custom) = env::var("ANTIGRAVITY_MEMORY_HOME") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            let custom_norm = normalize_slashes_lower(trimmed);
+            let custom_canon = canonicalize_nearest(Path::new(trimmed));
+            let custom_norm = normalize_slashes_lower(&custom_canon.to_string_lossy());
             let custom_norm = custom_norm.trim_end_matches('/');
             if norm == custom_norm || norm.starts_with(&format!("{custom_norm}/")) {
                 return true;
             }
         }
     }
-    norm.contains("/.agents/memory/")
-        || norm.ends_with("/.agents/memory")
-        || norm.contains("/.gemini/memory/")
-        || norm.ends_with("/.gemini/memory")
-        || norm.starts_with(".agents/memory/")
+    let matches_mem = |s: &str| {
+        s.contains("/.agents/memory/")
+            || s.ends_with("/.agents/memory")
+            || s.contains("/.gemini/memory/")
+            || s.ends_with("/.gemini/memory")
+            || s.starts_with(".agents/memory/")
+            || s == ".agents/memory"
+    };
+    matches_mem(&norm) || matches_mem(&raw_norm)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

@@ -1046,3 +1046,67 @@ fn v1_4_1_dogfood_parity_fixes() {
     assert_ne!(dc_bad, 0);
     assert!(d_bad_err.contains("Workspace directory not found"), "expected explicit doctor dir error: {d_bad_err}");
 }
+
+#[test]
+fn v1_4_2_redteam_security_hardening() {
+    let sb = Sandbox::new("v1_4_2_redteam");
+    let ws_path = &sb.project_dir;
+    let ws = &ws_path.to_string_lossy().to_string();
+
+    let (ic, _, ie) = run_bin(&sb, &["init", "--workspace", ws], None);
+    assert_eq!(ic, 0, "init failed: {ie}");
+
+    // 1. archive blocks path traversal, absolute paths, INDEX.md, ACTIVE.md
+    let outside_doc = ws_path.join("README_OUTSIDE.md");
+    fs::write(&outside_doc, "# Outside\n- [2020-01-01] Old bullet\n").unwrap();
+    let (a1, _, e1) = run_bin(&sb, &["archive", "../../README_OUTSIDE.md", "--workspace", ws, "--older-than", "30d", "--dry-run"], None);
+    assert_ne!(a1, 0, "traversal archive should fail");
+    assert!(e1.contains("resolves outside project memory store"), "unexpected err: {e1}");
+
+    let (a2, _, e2) = run_bin(&sb, &["archive", "INDEX.md", "--workspace", ws, "--older-than", "0d", "--dry-run"], None);
+    assert_ne!(a2, 0, "INDEX.md archive should fail");
+    assert!(e2.contains("Refused to archive protected"), "unexpected err: {e2}");
+
+    // 2. PreToolUse secret-guard blocks lexical `.agents/./memory/` and `.agents/sub/../memory/` bypasses
+    let fake_pat = format!("{}_{}", "ghp", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+    for bypass_path in [".agents/./memory/s1.md", ".agents/sub/../memory/s2.md"] {
+        let sg_in = json!({
+            "cwd": ws,
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": bypass_path, "Content": format!("leak: {fake_pat}")}
+            }
+        })
+        .to_string();
+        let (sc, s_out, _) = run_bin(&sb, &["hook", "secret-guard"], Some(&sg_in));
+        assert_eq!(sc, 0);
+        assert!(s_out.contains("\"decision\":\"deny\""), "secret-guard bypassed on {bypass_path}: {s_out}");
+    }
+
+    // 3. detect_secrets catches real secret after placeholder on the same line
+    let sg_multi = json!({
+        "cwd": ws,
+        "toolCall": {
+            "name": "write_file",
+            "args": {
+                "Path": ".agents/memory/multi.md",
+                "Content": "api_key=placeholder_value_123456  api_key=REAL_LIVE_SECRET_999999999"
+            }
+        }
+    })
+    .to_string();
+    let (smc, sm_out, _) = run_bin(&sb, &["hook", "secret-guard"], Some(&sg_multi));
+    assert_eq!(smc, 0);
+    assert!(sm_out.contains("\"decision\":\"deny\""), "multi-match line bypassed secret-guard: {sm_out}");
+
+    // 4. lesson & handoff flatten newlines (no Markdown heading / fake bullet injection)
+    let (lc, _, le) = run_bin(&sb, &["lesson", "LineA\n## Injected", "Cause1\n- [2020-01-01] **Fake**", "Fix1\nFix2", "--workspace", ws], None);
+    assert_eq!(lc, 0, "lesson failed: {le}");
+    let lessons_body = fs::read_to_string(ws_path.join(".agents/memory/lessons-and-gotchas.md")).unwrap();
+    assert!(!lessons_body.contains("\n## Injected") && !lessons_body.contains("\n- [2020-01-01]"), "newline injection leaked into lessons: {lessons_body}");
+
+    let (hc, _, he) = run_bin(&sb, &["handoff", "--workspace", ws, "--status", "active", "--goal", "Goal1\n## Evil", "--next", "Step1\n- FakeStep"], None);
+    assert_eq!(hc, 0, "handoff failed: {he}");
+    let active_body = fs::read_to_string(ws_path.join(".agents/memory/ACTIVE.md")).unwrap();
+    assert!(!active_body.contains("\n## Evil") && !active_body.contains("\n- FakeStep"), "newline injection leaked into ACTIVE.md: {active_body}");
+}

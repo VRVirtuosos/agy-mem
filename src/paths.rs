@@ -122,27 +122,32 @@ pub fn normalize_path_key(p: &Path) -> String {
 }
 
 pub fn canonicalize_nearest(p: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(p) {
-        return strip_win_verbatim(&c);
-    }
-    let mut cur = p.to_path_buf();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !cur.exists() {
-        let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
-            break;
-        };
-        tail.push(name);
-        if !cur.pop() {
-            break;
+    use std::path::Component;
+    let mut resolved = PathBuf::new();
+    let mut all_existed = true;
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(pre) => resolved.push(pre.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(nm) => {
+                resolved.push(nm);
+                if all_existed {
+                    if resolved.exists() {
+                        if let Ok(c) = fs::canonicalize(&resolved) {
+                            resolved = strip_win_verbatim(&c);
+                        }
+                    } else {
+                        all_existed = false;
+                    }
+                }
+            }
         }
     }
-    let mut base = fs::canonicalize(&cur)
-        .map(|c| strip_win_verbatim(&c))
-        .unwrap_or(cur);
-    for seg in tail.into_iter().rev() {
-        base.push(seg);
-    }
-    base
+    strip_win_verbatim(&resolved)
 }
 
 pub fn path_is_inside(child: &Path, parent: &Path) -> bool {

@@ -4,6 +4,18 @@ All notable updates to **`agy-mem`** are documented in this file using clear, pl
 
 ---
 
+## v1.4.2 — Red-Team Security & Integrity Hardening
+
+**Summary:** Backports all applicable security and integrity fixes from **`agy-fast-mem v1.3.2`** into standalone **`agy-mem`**, keeping **1 MCP tool (`<= 1 KB` schema)** and **zero new dependencies**.
+
+### Security & Integrity Fixes
+- **Strict Containment Guard in `archive` (`src/write.rs`):** Closed a path-traversal vulnerability where `archive` joined `file` directly onto `.agents/memory/`, allowing `../../...` or absolute paths to target external `.md` files or protected `INDEX.md` / `ACTIVE.md` / `local/` files. Targets are now canonicalized, strictly verified with `path_is_inside`, restricted to top-level topic `.md` files, and reported via clean `display_path()`.
+- **Canonicalized `PreToolUse` Secret-Guard Path Detection (`src/secrets.rs`):** `is_memory_path()` now resolves paths (and `ANTIGRAVITY_MEMORY_HOME`) through `canonicalize_nearest()`, closing lexical `.agents/./memory/` / `sub/../memory/` and symlink bypasses against Antigravity's `PreToolUse` secret guard.
+- **Multi-Match Line Scanning in `detect_secrets()` (`src/secrets.rs`):** Replaced single `.find(line)` with `.find_iter(line)` so an earlier placeholder or UUID on the same line can never hide a real secret later on that line.
+- **Single-Line Sanitization for `lesson` & `handoff` (`src/write.rs`):** Collapsed `\r`/`\n` whitespace inside `lesson` (`symptom`, `cause`, `fix`) and `handoff` (`goal`, `next`, `blockers`) to prevent Markdown heading or fake bullet injection.
+
+---
+
 ## v1.4.1 — Dogfood Parity Polish: Workspace-Relative Memory Paths, Clean Windows Paths & Consistent Lesson Deduplication
 
 **Summary:** Backports all applicable real-world dogfood fixes from **`agy-fast-mem v1.3.1`** into standalone **`agy-mem`** while preserving **1 MCP tool (`<= 1 KB` schema)** and **zero new dependencies**.
